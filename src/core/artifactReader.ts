@@ -1,0 +1,142 @@
+import type {
+  FlightLifecycleState,
+  LiveAircraftState,
+  LiveVehicleState,
+  LiveWorldSnapshot,
+  PlannedFlight,
+  SimulationResult,
+} from './types';
+
+/**
+ * Pure presentation reader over Python backend trajectory artifacts.
+ * Contains zero routing, scheduling, or geospatial projection logic—all
+ * (x, y) and (lat, lon) coordinates originate from Python backend samples.
+ */
+export function readWorldArtifactsAtTime(
+  sim: SimulationResult,
+  timeSec: number,
+): LiveWorldSnapshot {
+  const aircraft: LiveAircraftState[] = [];
+  const standStatus = new Map<
+    string,
+    { status: 'FREE' | 'OCCUPIED' | 'BUFFER' | 'REMOTE'; flight?: PlannedFlight }
+  >();
+
+  for (const pf of sim.flights) {
+    if (timeSec >= pf.standStartSec && timeSec <= pf.standEndSec) {
+      standStatus.set(pf.standId, {
+        status: pf.isRemote ? 'REMOTE' : 'OCCUPIED',
+        flight: pf,
+      });
+    } else if (
+      timeSec > pf.standEndSec &&
+      timeSec <= pf.standEndSec + 300 &&
+      !standStatus.has(pf.standId)
+    ) {
+      standStatus.set(pf.standId, { status: 'BUFFER', flight: pf });
+    }
+
+    const first = pf.samples[0];
+    const last = pf.samples[pf.samples.length - 1];
+    if (!first || !last || timeSec < first.timeSec || timeSec > last.timeSec) {
+      continue;
+    }
+
+    let idx = 0;
+    for (let i = 0; i < pf.samples.length - 1; i++) {
+      if (timeSec >= pf.samples[i].timeSec && timeSec <= pf.samples[i + 1].timeSec) {
+        idx = i;
+        break;
+      }
+    }
+    const a = pf.samples[idx];
+    const b = pf.samples[Math.min(pf.samples.length - 1, idx + 1)];
+    const span = Math.max(0.001, b.timeSec - a.timeSec);
+    const alpha = Math.max(0, Math.min(1, (timeSec - a.timeSec) / span));
+
+    const x = a.x + (b.x - a.x) * alpha;
+    const y = a.y + (b.y - a.y) * alpha;
+    const lat = a.lat + (b.lat - a.lat) * alpha;
+    const lon = a.lon + (b.lon - a.lon) * alpha;
+    const altitudeFt = Math.round(a.altitudeFt + (b.altitudeFt - a.altitudeFt) * alpha);
+    const speedKt = Math.round(a.speedKt + (b.speedKt - a.speedKt) * alpha);
+    const state: FlightLifecycleState = alpha > 0.85 ? b.state : a.state;
+
+    const trail: { x: number; y: number; lat: number; lon: number }[] = [];
+    for (let back = 45; back >= 5; back -= 10) {
+      const tt = timeSec - back;
+      if (tt < first.timeSec) continue;
+      for (let i = 0; i < pf.samples.length - 1; i++) {
+        if (tt >= pf.samples[i].timeSec && tt <= pf.samples[i + 1].timeSec) {
+          const sa = pf.samples[i];
+          const sb = pf.samples[i + 1];
+          const tAlpha = (tt - sa.timeSec) / Math.max(0.001, sb.timeSec - sa.timeSec);
+          trail.push({
+            x: sa.x + (sb.x - sa.x) * tAlpha,
+            y: sa.y + (sb.y - sa.y) * tAlpha,
+            lat: sa.lat + (sb.lat - sa.lat) * tAlpha,
+            lon: sa.lon + (sb.lon - sa.lon) * tAlpha,
+          });
+          break;
+        }
+      }
+    }
+    trail.push({ x, y, lat, lon });
+
+    aircraft.push({
+      flightId: pf.flightId,
+      callsign: pf.callsign,
+      airline: pf.airline,
+      aircraftType: pf.aircraftType,
+      icaoCode: pf.icaoCode,
+      wakeCategory: pf.wakeCategory,
+      standId: pf.standId,
+      departureRunwayId: pf.departureRunwayId,
+      x,
+      y,
+      lat,
+      lon,
+      headingDeg: b.headingDeg,
+      speedKt,
+      altitudeFt,
+      state,
+      delayMin: Number((pf.departureDelaySec / 60).toFixed(1)),
+      tobtSec: pf.tobtSec,
+      tsatSec: pf.tsatSec,
+      ttotSec: pf.ttotSec,
+      trail,
+      outboundPathNodeIds: pf.outboundPathNodeIds,
+    });
+  }
+
+  const vehicles: LiveVehicleState[] = [];
+  for (const v of sim.vehicles) {
+    const first = v.samples[0];
+    const last = v.samples[v.samples.length - 1];
+    if (!first || !last || timeSec < first.timeSec || timeSec > last.timeSec) continue;
+    let idx = 0;
+    for (let i = 0; i < v.samples.length - 1; i++) {
+      if (timeSec >= v.samples[i].timeSec && timeSec <= v.samples[i + 1].timeSec) {
+        idx = i;
+        break;
+      }
+    }
+    const a = v.samples[idx];
+    const b = v.samples[Math.min(v.samples.length - 1, idx + 1)];
+    if (!a.active && !b.active) continue;
+    const alpha = (timeSec - a.timeSec) / Math.max(0.001, b.timeSec - a.timeSec);
+    vehicles.push({
+      id: v.id,
+      type: v.type,
+      label: v.label,
+      x: a.x + (b.x - a.x) * alpha,
+      y: a.y + (b.y - a.y) * alpha,
+      lat: a.lat + (b.lat - a.lat) * alpha,
+      lon: a.lon + (b.lon - a.lon) * alpha,
+      headingDeg: b.headingDeg,
+      active: true,
+    });
+  }
+
+  return { aircraft, vehicles, standStatus };
+}

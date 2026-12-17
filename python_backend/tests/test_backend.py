@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+from python_backend.airports import (
+    AIRPORT_PRESETS,
+    EDDF_AIRPORT,
+    EDDM_AIRPORT,
+    KJFK_AIRPORT,
+    LFPG_AIRPORT,
+    validate_airport_graph,
+)
+from python_backend.app import AeroTurnRequestHandler
+from python_backend.benchmark import run_multi_seed_benchmark
+from python_backend.golden_scenarios import run_golden_suite
+from python_backend.irl_compare import generate_sample_irl_sequence, run_irl_comparison
+from python_backend.ml_predictor import get_ml_congestion_model
+from python_backend.models import haversine_m
+from python_backend.saved_scenarios import PRELOADED_SAVED_SCENARIOS
+from python_backend.simulation import (
+    SCENARIO_PRESETS,
+    build_scenario_config,
+    get_live_world_snapshot,
+    run_simulation,
+)
+
+
+class AeroTurnPythonBackendTests(unittest.TestCase):
+    def test_wgs84_airport_presets_connectivity_and_true_coordinates(self) -> None:
+        self.assertEqual(len(AIRPORT_PRESETS), 4)
+        for apt in AIRPORT_PRESETS:
+            check = validate_airport_graph(apt)
+            self.assertTrue(check["valid"], f"{apt['id']} graph errors: {check['errors']}")
+            for n in apt["nodes"]:
+                self.assertIn("lat", n)
+                self.assertIn("lon", n)
+            for t in apt["terminals"]:
+                self.assertIn("polygonLatLon", t)
+                self.assertGreaterEqual(len(t["polygonLatLon"]), 4)
+                self.assertIn("polygonXy", t)
+
+        # Verify real-world threshold anchors align within <5m of official AIP/FAA coords
+        jfk_nodes = {n["id"]: n for n in KJFK_AIRPORT["nodes"]}
+        self.assertLess(haversine_m(jfk_nodes["RWY_04L_THR"]["lat"], jfk_nodes["RWY_04L_THR"]["lon"], 40.622021, -73.785584), 5.0)
+        self.assertLess(haversine_m(jfk_nodes["RWY_13R_THR"]["lat"], jfk_nodes["RWY_13R_THR"]["lon"], 40.648333, -73.816667), 5.0)
+
+        # Verify EDDF terminals sit north of 25C (lat > 50.044)
+        fra_terms = {t["id"]: t for t in EDDF_AIRPORT["terminals"]}
+        self.assertGreater(fra_terms["T1_ABZ"]["centerLat"], 50.044)
+
+        # Verify LFPG circular terminal 1 exact coordinates
+        cdg_terms = {t["id"]: t for t in LFPG_AIRPORT["terminals"]}
+        self.assertLess(haversine_m(cdg_terms["T1_CAMEMBERT"]["centerLat"], cdg_terms["T1_CAMEMBERT"]["centerLon"], 49.01442, 2.54185), 5.0)
+
+        # Verify EDDM real parallel runways 26R / 26L
+        muc_rwys = {r["id"] for r in EDDM_AIRPORT["runways"]}
+        self.assertEqual(muc_rwys, {"26R", "26L"})
+
+    def test_determinism_and_all_presets_zero_violations(self) -> None:
+        for preset in SCENARIO_PRESETS:
+            sc = build_scenario_config(preset["id"], airport=EDDM_AIRPORT)
+            sim_a = run_simulation(sc, "OPTIMIZER", EDDM_AIRPORT)
+            sim_b = run_simulation(sc, "OPTIMIZER", EDDM_AIRPORT)
+            self.assertTrue(sim_a["validation"]["valid"], f"{preset['id']} violations: {sim_a['validation']['violations']}")
+            self.assertEqual(sim_a["kpis"]["totalDelayMin"], sim_b["kpis"]["totalDelayMin"])
+            # Ensure backend-precision lat/lon on trajectory samples
+            first_sample = sim_a["flights"][0]["samples"][0]
+            self.assertIn("lat", first_sample)
+            self.assertIn("lon", first_sample)
+
+            snap = get_live_world_snapshot(sim_a, sim_a["startSec"] + 420)
+            for ac in snap["aircraft"]:
+                self.assertIn("lat", ac)
+                self.assertIn("lon", ac)
+
+    def test_ml_congestion_predictor_beats_analytic_mae(self) -> None:
+        model = get_ml_congestion_model()
+        self.assertGreater(model["trainingSamples"], 400)
+        self.assertLess(model["mlMaeSec"], model["analyticMaeSec"])
+
+    def test_golden_suite_all_pass(self) -> None:
+        res = run_golden_suite()
+        self.assertEqual(len(res), 5)
+        for item in res:
+            self.assertTrue(item["passed"], f"Golden {item['id']} failed: {item['detail']}")
+
+    def test_saved_scenarios_and_irl_compare(self) -> None:
+        by_id = {a["id"]: a for a in AIRPORT_PRESETS}
+        for item in PRELOADED_SAVED_SCENARIOS:
+            apt = by_id.get(item["airportId"], EDDM_AIRPORT)
+            sim = run_simulation(item["scenario"], "OPTIMIZER", apt)
+            self.assertTrue(sim["validation"]["valid"], f"Saved {item['id']} invalid: {sim['validation']['violations']}")
+
+        for apt in (EDDM_AIRPORT, KJFK_AIRPORT):
+            sample = generate_sample_irl_sequence(apt)
+            cmp_res = run_irl_comparison(sample["flights"], apt)
+            self.assertTrue(cmp_res["irlSim"]["validation"]["valid"])
+            self.assertTrue(cmp_res["optSim"]["validation"]["valid"])
+            self.assertGreater(len(cmp_res["diffs"]), 0)
+
+    def test_benchmark_suite(self) -> None:
+        suite = run_multi_seed_benchmark("normal_day", seed_count=3, base_seed=1000, airport=KJFK_AIRPORT)
+        self.assertEqual(len(suite["modes"]), 4)
+        for m in suite["modes"]:
+            self.assertEqual(m["totalViolations"], 0)
+
+    def test_http_server_endpoints(self) -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AeroTurnRequestHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["backend"], "python")
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/simulate",
+                data=json.dumps({"airportId": "kjfk", "presetId": "peak_bank", "mode": "OPTIMIZER"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                sim_resp = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(sim_resp["simulation"]["validation"]["valid"])
+                self.assertIn("aircraft", sim_resp["snapshot"])
+        finally:
+            srv.shutdown()
+            srv.server_close()

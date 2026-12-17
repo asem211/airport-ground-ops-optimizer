@@ -1,9 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { DEMO_AIRPORT } from '../core/data';
-import { getLiveWorldSnapshot } from '../core/simulation';
-import type { LiveAircraftState, LiveVehicleState, SimulationResult } from '../core/types';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import { readWorldArtifactsAtTime } from '../core/artifactReader';
+import type {
+  AirportDefinition,
+  LiveAircraftState,
+  LiveVehicleState,
+  PlannedFlight,
+  SimulationResult,
+} from '../core/types';
 
 interface AirfieldCanvasProps {
+  airport: AirportDefinition;
   sim: SimulationResult;
   simTimeSec: number;
   selectedFlightId: string | null;
@@ -11,189 +18,109 @@ interface AirfieldCanvasProps {
   showRouteOverlay: boolean;
   showTrails: boolean;
   showVehicles: boolean;
+  irlBaselineFlight?: PlannedFlight | null;
 }
 
 const WORLD_W = 2400;
 const WORLD_H = 1300;
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 6.0;
 
 function stateColor(ac: LiveAircraftState): string {
-  if (ac.state === 'HOLDING' || ac.delayMin >= 15) return '#DC2626'; // Crimson alert
-  if (ac.delayMin >= 5 || ac.state === 'PUSHBACK') return '#D97706'; // Amber delayed/pushback
-  if (ac.state === 'AIRBORNE_APPROACH' || ac.state === 'CLIMBOUT') return '#38BDF8'; // Sky airborne
-  return '#16A34A'; // Nominal ground flow
+  if (ac.state === 'HOLDING' || ac.delayMin >= 15) return '#EF4444';
+  if (ac.delayMin >= 5 || ac.state === 'PUSHBACK') return '#F59E0B';
+  if (ac.state === 'AIRBORNE_APPROACH' || ac.state === 'CLIMBOUT') return '#38BDF8';
+  return '#10B981';
 }
 
-function drawStaticAirfield(ctx: CanvasRenderingContext2D, w: number, h: number, closedRunwayId: string) {
-  const sx = w / WORLD_W;
-  const sy = h / WORLD_H;
-  const mapX = (x: number) => x * sx;
-  const mapY = (y: number) => y * sy;
-
-  // Background airfield grass/ground
-  ctx.fillStyle = '#0B1120';
-  ctx.fillRect(0, 0, w, h);
-
-  // Subtle coordinate grid
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
-  ctx.lineWidth = 1;
-  for (let gx = 200; gx < WORLD_W; gx += 200) {
-    ctx.beginPath();
-    ctx.moveTo(mapX(gx), 0);
-    ctx.lineTo(mapX(gx), h);
-    ctx.stroke();
+function shortStateLabel(state: LiveAircraftState['state']): string {
+  switch (state) {
+    case 'AIRBORNE_APPROACH':
+      return 'APP';
+    case 'LANDED':
+      return 'LND';
+    case 'TAXI_IN':
+      return 'TXI';
+    case 'ON_BLOCK':
+      return 'BLK';
+    case 'TURNAROUND':
+      return 'TRN';
+    case 'READY':
+      return 'RDY';
+    case 'PUSHBACK':
+      return 'PSH';
+    case 'TAXI_OUT':
+      return 'TXO';
+    case 'HOLDING':
+      return 'HLD';
+    case 'LINEUP':
+      return 'LUP';
+    case 'TAKEOFF':
+      return 'TOF';
+    case 'CLIMBOUT':
+      return 'CLB';
+    default:
+      return state.slice(0, 3);
   }
-  for (let gy = 200; gy < WORLD_H; gy += 200) {
-    ctx.beginPath();
-    ctx.moveTo(0, mapY(gy));
-    ctx.lineTo(w, mapY(gy));
-    ctx.stroke();
+}
+
+function runwayPairLabels(rwyId: string): [string, string] {
+  const cleanId = rwyId.trim().toUpperCase();
+  const num = parseInt(cleanId.replace(/\D/g, ''), 10);
+  const suffix = cleanId.replace(/\d/g, '');
+  if (!Number.isNaN(num)) {
+    const opp = ((num + 17) % 36) + 1;
+    const oppSuffix = suffix === 'L' ? 'R' : suffix === 'R' ? 'L' : suffix;
+    return [cleanId, `${String(opp).padStart(2, '0')}${oppSuffix}`];
   }
+  return [cleanId, cleanId];
+}
 
-  // Apron pavement (Terminal 1 & Terminal 2)
-  ctx.fillStyle = '#151E32';
-  ctx.strokeStyle = '#24324B';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(mapX(390), mapY(530), mapX(1560) - mapX(390), mapY(695) - mapY(530), 8);
-  ctx.fill();
-  ctx.stroke();
-
-  // Terminal Concourse Buildings
-  ctx.fillStyle = '#1E293B';
-  ctx.strokeStyle = '#475569';
-  ctx.beginPath();
-  ctx.roundRect(mapX(420), mapY(620), mapX(1240) - mapX(420), mapY(675) - mapY(620), 4);
-  ctx.fill();
-  ctx.stroke();
+function drawVectorArrowPath(
+  ctx: CanvasRenderingContext2D,
+  points: { x: number; y: number }[],
+  strokeStyle: string,
+  dashed = false,
+) {
+  if (points.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = strokeStyle;
+  ctx.fillStyle = strokeStyle;
+  ctx.lineWidth = 2;
+  if (dashed) ctx.setLineDash([5, 4]);
 
   ctx.beginPath();
-  ctx.roundRect(mapX(1370), mapY(620), mapX(1920) - mapX(1370), mapY(675) - mapY(620), 4);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.fillStyle = '#94A3B8';
-  ctx.font = `600 ${Math.max(10, Math.round(11 * sy))}px "Plus Jakarta Sans", sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.fillText('TERMINAL 1 · SCHENGEN (G1–G6)', mapX(830), mapY(653));
-  ctx.fillText('TERMINAL 2 · NON-SCHENGEN WIDE (G7–G10)', mapX(1645), mapY(653));
-
-  // Remote Apron pavement
-  ctx.fillStyle = '#151E32';
-  ctx.strokeStyle = '#24324B';
-  ctx.beginPath();
-  ctx.roundRect(mapX(820), mapY(55), mapX(1380) - mapX(820), mapY(135) - mapY(55), 6);
-  ctx.fill();
-  ctx.stroke();
-
-  ctx.fillStyle = '#64748B';
-  ctx.font = `500 ${Math.max(9, Math.round(10 * sy))}px "DM Sans", sans-serif`;
-  ctx.fillText('REMOTE APRON (R1–R4)', mapX(1100), mapY(45));
-
-  // Service road loop
-  ctx.strokeStyle = 'rgba(217, 119, 6, 0.25)';
-  ctx.lineWidth = Math.max(1.5, 2 * sx);
-  ctx.setLineDash([4, 4]);
-  ctx.beginPath();
-  ctx.moveTo(mapX(500), mapY(710));
-  ctx.lineTo(mapX(1850), mapY(710));
+  points.forEach((p, idx) => {
+    if (idx === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  });
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Taxiways
-  const nodeMap = new Map(DEMO_AIRPORT.nodes.map((n) => [n.id, n]));
-  for (const edge of DEMO_AIRPORT.edges) {
-    const a = nodeMap.get(edge.from);
-    const b = nodeMap.get(edge.to);
-    if (!a || !b) continue;
-    if (a.kind.startsWith('AIR_') || b.kind.startsWith('AIR_')) continue;
-    if (a.kind.startsWith('RWY_') && b.kind.startsWith('RWY_')) continue;
-
-    ctx.strokeStyle = edge.isRunwayCrossing ? '#475569' : '#283548';
-    ctx.lineWidth = Math.max(4, 14 * sy);
-    ctx.lineCap = 'round';
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    if (segLen < 22) continue;
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    ctx.save();
+    ctx.translate(mx, my);
+    ctx.rotate(ang);
     ctx.beginPath();
-    ctx.moveTo(mapX(a.x), mapY(a.y));
-    ctx.lineTo(mapX(b.x), mapY(b.y));
-    ctx.stroke();
-
-    // Taxiway centerline
-    ctx.strokeStyle = edge.isRunwayCrossing ? '#F59E0B' : 'rgba(250, 204, 21, 0.42)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(mapX(a.x), mapY(a.y));
-    ctx.lineTo(mapX(b.x), mapY(b.y));
-    ctx.stroke();
+    ctx.moveTo(4.5, 0);
+    ctx.lineTo(-3, -3);
+    ctx.lineTo(-3, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
   }
-
-  // Runways (27R top, 27L bottom)
-  for (const rwy of DEMO_AIRPORT.runways) {
-    const ry = mapY(rwy.yMeters);
-    const rx1 = mapX(240);
-    const rx2 = mapX(2170);
-    const rh = Math.max(18, 38 * sy);
-    const isClosed = closedRunwayId === rwy.id;
-
-    // Runway asphalt
-    ctx.fillStyle = isClosed ? '#2A181D' : '#1E293B';
-    ctx.strokeStyle = isClosed ? '#DC2626' : '#475569';
-    ctx.lineWidth = 1.5;
-    ctx.fillRect(rx1, ry - rh / 2, rx2 - rx1, rh);
-    ctx.strokeRect(rx1, ry - rh / 2, rx2 - rx1, rh);
-
-    // Centerline dashes
-    ctx.strokeStyle = 'rgba(248, 250, 252, 0.65)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([12, 10]);
-    ctx.beginPath();
-    ctx.moveTo(rx1 + 26, ry);
-    ctx.lineTo(rx2 - 26, ry);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Threshold piano keys
-    ctx.fillStyle = '#E2E8F0';
-    for (let k = -2; k <= 2; k++) {
-      ctx.fillRect(rx2 - 20, ry + k * 4 - 1, 14, 2);
-      ctx.fillRect(rx1 + 6, ry + k * 4 - 1, 14, 2);
-    }
-
-    // Runway labels
-    ctx.fillStyle = isClosed ? '#FCA5A5' : '#E2E8F0';
-    ctx.font = `700 ${Math.max(10, Math.round(12 * sy))}px "JetBrains Mono", monospace`;
-    ctx.textAlign = 'right';
-    ctx.fillText(isClosed ? `${rwy.id} CLOSED` : rwy.id, rx2 - 28, ry + 4);
-    ctx.textAlign = 'left';
-    ctx.fillText(rwy.id === '27R' ? '09L' : '09R', rx1 + 28, ry + 4);
-
-    if (isClosed) {
-      ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 2.5;
-      for (let cx = 500; cx <= 1900; cx += 450) {
-        const px = mapX(cx);
-        ctx.beginPath();
-        ctx.moveTo(px - 10, ry - 10);
-        ctx.lineTo(px + 10, ry + 10);
-        ctx.moveTo(px + 10, ry - 10);
-        ctx.lineTo(px - 10, ry + 10);
-        ctx.stroke();
-      }
-    }
-  }
-
-  // Holding point markers
-  for (const node of DEMO_AIRPORT.nodes) {
-    if (node.kind === 'HOLD_POINT') {
-      ctx.fillStyle = '#F59E0B';
-      ctx.fillRect(mapX(node.x) - 10, mapY(node.y) - 2, 20, 4);
-      ctx.fillStyle = '#FCD34D';
-      ctx.font = `600 9px "JetBrains Mono", monospace`;
-      ctx.textAlign = 'center';
-      ctx.fillText(node.label, mapX(node.x), mapY(node.y) + 15);
-    }
-  }
+  ctx.restore();
 }
 
 export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
+  airport,
   sim,
   simTimeSec,
   selectedFlightId,
@@ -201,16 +128,38 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
   showRouteOverlay,
   showTrails,
   showVehicles,
+  irlBaselineFlight,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const staticCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 960, height: 520 });
   const [hoveredVehicle, setHoveredVehicle] = useState<LiveVehicleState | null>(null);
 
-  const nodeMap = useMemo(() => new Map(DEMO_AIRPORT.nodes.map((n) => [n.id, n])), []);
+  // Interactive Zoom & Pan state (single atomic object so StrictMode never double-pans)
+  const [view, setView] = useState<{ zoom: number; panX: number; panY: number }>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const zoom = view.zoom;
+  const pan = useMemo(() => ({ x: view.panX, y: view.panY }), [view.panX, view.panY]);
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, origPanX: 0, origPanY: 0, moved: false });
+  const suppressClickRef = useRef(false);
 
-  // Observe container resize for crisp DPR rendering
+  const nodeMap = useMemo(() => new Map(airport.nodes.map((n) => [n.id, n])), [airport]);
+
+  // Reset zoom & pan cleanly when switching airports
+  useEffect(() => {
+    setView({ zoom: 1, panX: 0, panY: 0 });
+  }, [airport.id]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -218,30 +167,43 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
       const rect = entries[0]?.contentRect;
       if (!rect) return;
       const w = Math.max(280, Math.floor(rect.width));
-      const h = Math.max(210, Math.floor(w * (1300 / 2400)));
+      const h = Math.max(220, Math.floor(w * (1300 / 2400)));
       setSize({ width: w, height: Math.min(540, h) });
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  // Cache static airfield layer whenever size or closedRunwayId changes
+  const applyZoomFactor = useCallback((factor: number, anchorX: number, anchorY: number) => {
+    setView((prev) => {
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((prev.zoom * factor).toFixed(3))));
+      const ratio = nextZoom / prev.zoom;
+      return {
+        zoom: nextZoom,
+        panX: anchorX - (anchorX - prev.panX) * ratio,
+        panY: anchorY - (anchorY - prev.panY) * ratio,
+      };
+    });
+  }, []);
+
+  // Non-passive wheel zoom anchored on cursor
   useEffect(() => {
-    const offscreen = document.createElement('canvas');
-    const dpr = window.devicePixelRatio || 1;
-    offscreen.width = size.width * dpr;
-    offscreen.height = size.height * dpr;
-    const ctx = offscreen.getContext('2d');
-    if (ctx) {
-      ctx.scale(dpr, dpr);
-      drawStaticAirfield(ctx, size.width, size.height, sim.closedRunwayId);
-    }
-    staticCanvasRef.current = offscreen;
-  }, [size.width, size.height, sim.closedRunwayId]);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      applyZoomFactor(factor, cx, cy);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [applyZoomFactor]);
 
-  const snapshot = useMemo(() => getLiveWorldSnapshot(sim, simTimeSec), [sim, simTimeSec]);
+  const snapshot = useMemo(() => readWorldArtifactsAtTime(sim, simTimeSec), [sim, simTimeSec]);
 
-  // Draw dynamic frame
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -253,185 +215,437 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const w = size.width;
+    const h = size.height;
+    const sx = w / WORLD_W;
+    const sy = h / WORLD_H;
+    const baseScale = Math.min(sx, sy);
+
+    const toScreenX = (wx: number) => wx * sx * zoom + pan.x;
+    const toScreenY = (wy: number) => wy * sy * zoom + pan.y;
+
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // 1. Blit cached static airfield
-    if (staticCanvasRef.current) {
-      ctx.drawImage(staticCanvasRef.current, 0, 0, size.width, size.height);
+    // Nocturnal Tower background
+    ctx.fillStyle = '#0F1115';
+    ctx.fillRect(0, 0, w, h);
+
+    // Structural hairline grid in world coordinates
+    ctx.strokeStyle = 'rgba(38, 43, 54, 0.55)';
+    ctx.lineWidth = 1;
+    for (let gx = 200; gx < WORLD_W; gx += 200) {
+      const xPos = toScreenX(gx);
+      if (xPos < 0 || xPos > w) continue;
+      ctx.beginPath();
+      ctx.moveTo(xPos, 0);
+      ctx.lineTo(xPos, h);
+      ctx.stroke();
+    }
+    for (let gy = 200; gy < WORLD_H; gy += 200) {
+      const yPos = toScreenY(gy);
+      if (yPos < 0 || yPos > h) continue;
+      ctx.beginPath();
+      ctx.moveTo(0, yPos);
+      ctx.lineTo(w, yPos);
+      ctx.stroke();
     }
 
-    const sx = size.width / WORLD_W;
-    const sy = size.height / WORLD_H;
-    const mapX = (x: number) => x * sx;
-    const mapY = (y: number) => y * sy;
+    // Apron polygons (from backend points)
+    for (const apron of airport.aprons ?? []) {
+      if (apron.points.length < 3) continue;
+      ctx.fillStyle = '#181C24';
+      ctx.strokeStyle = '#262B36';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      apron.points.forEach(([px, py], i) => {
+        const sxp = toScreenX(px);
+        const syp = toScreenY(py);
+        if (i === 0) ctx.moveTo(sxp, syp);
+        else ctx.lineTo(sxp, syp);
+      });
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
 
-    // 2. Stand status pads
-    for (const stand of DEMO_AIRPORT.stands) {
+    // Terminal Concourse Buildings (prefer exact backend polygonXy when available)
+    for (const term of airport.terminals ?? []) {
+      ctx.fillStyle = '#1E232D';
+      ctx.strokeStyle = '#384152';
+      ctx.lineWidth = 1.25;
+      if (term.shape === 'CIRCLE') {
+        const cx = toScreenX(term.x + term.width / 2);
+        const cy = toScreenY(term.y + term.height / 2);
+        const rad = Math.max(8, ((term.width + term.height) / 4) * baseScale * zoom);
+        ctx.beginPath();
+        ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = `600 ${Math.max(8, Math.min(13, Math.round(9.5 * sy * Math.sqrt(zoom))))}px Inter, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(term.label, cx, cy + 3);
+      } else if (term.polygonXy && term.polygonXy.length >= 3) {
+        let sumX = 0;
+        let sumY = 0;
+        ctx.beginPath();
+        term.polygonXy.forEach(([px, py], idx) => {
+          const xPos = toScreenX(px);
+          const yPos = toScreenY(py);
+          sumX += xPos;
+          sumY += yPos;
+          if (idx === 0) ctx.moveTo(xPos, yPos);
+          else ctx.lineTo(xPos, yPos);
+        });
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        const cx = sumX / term.polygonXy.length;
+        const cy = sumY / term.polygonXy.length;
+        ctx.fillStyle = '#9CA3AF';
+        ctx.font = `600 ${Math.max(8, Math.min(12, Math.round(8.5 * sy * Math.sqrt(zoom))))}px Inter, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(term.label, cx, cy + 3);
+      } else {
+        const rx = toScreenX(term.x);
+        const ry = toScreenY(term.y);
+        const rw = term.width * sx * zoom;
+        const rh = term.height * sy * zoom;
+        ctx.beginPath();
+        ctx.roundRect(rx, ry, rw, rh, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#9CA3AF';
+        ctx.font = `600 ${Math.max(8, Math.min(12, Math.round(9 * sy * Math.sqrt(zoom))))}px Inter, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(term.label, rx + rw / 2, ry + rh / 2 + 3);
+      }
+    }
+
+    // Taxiways & Service Roads
+    for (const edge of airport.edges) {
+      const a = nodeMap.get(edge.from);
+      const b = nodeMap.get(edge.to);
+      if (!a || !b) continue;
+      if (a.kind.startsWith('AIR_') || b.kind.startsWith('AIR_')) continue;
+      if (a.kind.startsWith('RWY_') && b.kind.startsWith('RWY_')) continue;
+
+      const ax = toScreenX(a.x);
+      const ay = toScreenY(a.y);
+      const bx = toScreenX(b.x);
+      const by = toScreenY(b.y);
+
+      if (edge.isServiceRoad) {
+        ctx.strokeStyle = 'rgba(180, 83, 9, 0.35)';
+        ctx.lineWidth = Math.max(1.2, 2 * baseScale * Math.sqrt(zoom));
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        continue;
+      }
+
+      ctx.strokeStyle = edge.isRunwayCrossing ? '#2F3747' : '#232936';
+      ctx.lineWidth = Math.max(4.5, 13 * baseScale * zoom);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+
+      ctx.strokeStyle = edge.isRunwayCrossing ? '#D97706' : '#B45309';
+      ctx.lineWidth = Math.max(1, 0.9 * Math.sqrt(zoom));
+      if (edge.isRunwayCrossing) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Runways (scaled asphalt polygons + threshold bars + TDZ + designators)
+    for (const rwy of airport.runways) {
+      const thrNode = nodeMap.get(rwy.thresholdNodeId);
+      const endNode =
+        (rwy.endNodeId ? nodeMap.get(rwy.endNodeId) : undefined) ??
+        nodeMap.get(rwy.exitNodeIds[rwy.exitNodeIds.length - 1] ?? rwy.thresholdNodeId);
+
+      let x1: number;
+      let y1: number;
+      let x2: number;
+      let y2: number;
+      if (thrNode && endNode && (thrNode.x !== endNode.x || thrNode.y !== endNode.y)) {
+        x1 = toScreenX(thrNode.x);
+        y1 = toScreenY(thrNode.y);
+        x2 = toScreenX(endNode.x);
+        y2 = toScreenY(endNode.y);
+      } else {
+        const cy = toScreenY(rwy.yMeters);
+        x1 = toScreenX(240);
+        y1 = cy;
+        x2 = toScreenX(2170);
+        y2 = cy;
+      }
+
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.max(30, Math.hypot(dx, dy));
+      const angle = Math.atan2(dy, dx);
+      const rh = Math.max(12, 22 * baseScale * zoom);
+      const isClosed = sim.closedRunwayId === rwy.id;
+      const [thrLabel, oppLabel] = runwayPairLabels(rwy.id);
+
+      ctx.save();
+      ctx.translate(x1, y1);
+      ctx.rotate(angle);
+
+      ctx.fillStyle = isClosed ? '#2A181B' : '#2A313F';
+      ctx.strokeStyle = isClosed ? '#DC2626' : '#3E4759';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(-8, -rh / 2, len + 16, rh);
+      ctx.strokeRect(-8, -rh / 2, len + 16, rh);
+
+      // Threshold piano keys
+      ctx.fillStyle = '#E5E7EB';
+      const bars = 4;
+      const barSpacing = (rh - 4) / bars;
+      for (let b = 0; b < bars; b++) {
+        const by = -rh / 2 + 2 + b * barSpacing + 0.8;
+        ctx.fillRect(-3, by, Math.max(5, 8 * Math.sqrt(zoom)), Math.max(1, barSpacing * 0.45));
+        ctx.fillRect(len - Math.max(5, 8 * Math.sqrt(zoom)) + 3, by, Math.max(5, 8 * Math.sqrt(zoom)), Math.max(1, barSpacing * 0.45));
+      }
+
+      // TDZ markings
+      const tdzOffset = Math.min(len * 0.18, 28 * Math.sqrt(zoom));
+      ctx.fillRect(tdzOffset, -rh * 0.28, 10, 1.8);
+      ctx.fillRect(tdzOffset, rh * 0.28 - 1.8, 10, 1.8);
+      ctx.fillRect(len - tdzOffset - 10, -rh * 0.28, 10, 1.8);
+      ctx.fillRect(len - tdzOffset - 10, rh * 0.28 - 1.8, 10, 1.8);
+
+      // Dashed white centerline
+      ctx.strokeStyle = 'rgba(229, 231, 235, 0.72)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([8, 7]);
+      ctx.beginPath();
+      ctx.moveTo(tdzOffset + 16, 0);
+      ctx.lineTo(Math.max(tdzOffset + 20, len - tdzOffset - 16), 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Designator markings (kept upright regardless of runway heading)
+      const flipText = Math.abs(angle) > Math.PI / 2;
+      ctx.fillStyle = isClosed ? '#FCA5A5' : '#F3F4F6';
+      ctx.font = `700 ${Math.max(8, Math.min(13, Math.round(9 * Math.sqrt(zoom))))}px "JetBrains Mono", monospace`;
+      ctx.textBaseline = 'middle';
+
+      ctx.save();
+      ctx.translate(10, 0);
+      if (flipText) ctx.rotate(Math.PI);
+      ctx.textAlign = flipText ? 'right' : 'left';
+      ctx.fillText(isClosed ? `${thrLabel} CLSD` : thrLabel, 0, 0.5);
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(len - 10, 0);
+      if (flipText) ctx.rotate(Math.PI);
+      ctx.textAlign = flipText ? 'left' : 'right';
+      ctx.fillText(oppLabel, 0, 0.5);
+      ctx.restore();
+      ctx.textBaseline = 'alphabetic';
+
+      if (isClosed) {
+        ctx.strokeStyle = '#EF4444';
+        ctx.lineWidth = 2;
+        for (let cx = 60; cx < len - 50; cx += Math.max(70, len / 4)) {
+          ctx.beginPath();
+          ctx.moveTo(cx - 6, -6);
+          ctx.lineTo(cx + 6, 6);
+          ctx.moveTo(cx + 6, -6);
+          ctx.lineTo(cx - 6, 6);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    // Holding point markers
+    for (const node of airport.nodes) {
+      if (node.kind === 'HOLD_POINT') {
+        const hx = toScreenX(node.x);
+        const hy = toScreenY(node.y);
+        ctx.fillStyle = '#D97706';
+        ctx.fillRect(hx - 6, hy - 2, 12, 1.5);
+        ctx.fillRect(hx - 6, hy + 1, 12, 1.5);
+        if (zoom >= 1.15) {
+          ctx.font = `600 8px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          ctx.fillText(node.label, hx, hy + 11);
+        }
+      }
+    }
+
+    // Stand architectural pads
+    const standW = Math.max(15, Math.min(44, 18 * baseScale * zoom * 1.4));
+    const standH = Math.max(11, Math.min(34, 14 * baseScale * zoom * 1.4));
+    for (const stand of airport.stands) {
       const node = nodeMap.get(stand.nodeId);
       if (!node) continue;
       const st = snapshot.standStatus.get(stand.id);
-      const px = mapX(node.x);
-      const py = mapY(node.y);
+      const px = toScreenX(node.x);
+      const py = toScreenY(node.y);
 
-      let fill = 'rgba(30, 41, 59, 0.85)';
-      let stroke = '#475569';
+      let fill = '#161920';
+      let stroke = '#2D3442';
       if (st?.status === 'OCCUPIED') {
-        fill = 'rgba(14, 165, 233, 0.25)';
-        stroke = '#38BDF8';
+        fill = 'rgba(59, 130, 246, 0.16)';
+        stroke = '#3B82F6';
       } else if (st?.status === 'BUFFER') {
-        fill = 'rgba(217, 119, 6, 0.22)';
+        fill = 'rgba(217, 119, 6, 0.18)';
         stroke = '#D97706';
       } else if (st?.status === 'REMOTE') {
-        fill = 'rgba(168, 85, 247, 0.25)';
-        stroke = '#A855F7';
+        fill = 'rgba(139, 92, 246, 0.18)';
+        stroke = '#8B5CF6';
       }
 
       ctx.fillStyle = fill;
       ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.roundRect(px - 14, py - 12, 28, 24, 3);
-      ctx.fill();
-      ctx.stroke();
+      ctx.lineWidth = 1;
+      ctx.fillRect(px - standW / 2, py - standH / 2, standW, standH);
+      ctx.strokeRect(px - standW / 2, py - standH / 2, standW, standH);
 
       ctx.fillStyle = '#CBD5E1';
-      ctx.font = `600 9px "JetBrains Mono", monospace`;
+      ctx.font = `600 ${zoom >= 1.6 ? 9.5 : 8}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.fillText(stand.id, px, py + 3);
     }
 
-    // 3. Selected flight reserved SIPP route overlay
+    // Selected flight flat vector route paths with directional arrowheads
     if (showRouteOverlay && selectedFlightId) {
       const selectedPf = sim.flights.find((f) => f.flightId === selectedFlightId);
       if (selectedPf) {
-        const drawRoute = (nodeIds: string[], strokeStyle: string) => {
-          if (nodeIds.length < 2) return;
-          ctx.strokeStyle = strokeStyle;
-          ctx.lineWidth = 2.5;
-          ctx.setLineDash([6, 4]);
-          ctx.beginPath();
-          nodeIds.forEach((nid, i) => {
-            const n = nodeMap.get(nid);
-            if (!n) return;
-            if (i === 0) ctx.moveTo(mapX(n.x), mapY(n.y));
-            else ctx.lineTo(mapX(n.x), mapY(n.y));
-          });
-          ctx.stroke();
-          ctx.setLineDash([]);
-        };
-        drawRoute(selectedPf.inboundPathNodeIds, 'rgba(56, 189, 248, 0.65)');
-        drawRoute(selectedPf.outboundPathNodeIds, 'rgba(34, 197, 94, 0.85)');
+        const toPts = (ids: string[]) =>
+          ids
+            .map((nid) => nodeMap.get(nid))
+            .filter((n): n is NonNullable<typeof n> => Boolean(n))
+            .map((n) => ({ x: toScreenX(n.x), y: toScreenY(n.y) }));
+
+        if (irlBaselineFlight) {
+          drawVectorArrowPath(ctx, toPts(irlBaselineFlight.outboundPathNodeIds), '#F59E0B', true);
+        }
+        drawVectorArrowPath(ctx, toPts(selectedPf.inboundPathNodeIds), '#38BDF8', false);
+        drawVectorArrowPath(ctx, toPts(selectedPf.outboundPathNodeIds), '#10B981', false);
       }
     }
 
-    // 4. Ground vehicles
+    // GSE Vehicles
     if (showVehicles) {
       for (const v of snapshot.vehicles) {
-        const vx = mapX(v.x);
-        const vy = mapY(v.y);
+        const vx = toScreenX(v.x);
+        const vy = toScreenY(v.y);
         ctx.fillStyle =
           v.type === 'TOW_TUG'
-            ? '#A855F7'
+            ? '#8B5CF6'
             : v.type === 'FUEL_TRUCK'
-            ? '#F59E0B'
+            ? '#D97706'
             : v.type === 'PAX_BUS'
             ? '#38BDF8'
-            : '#94A3B8';
-        ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
+            : '#64748B';
+        ctx.fillRect(vx - 3, vy - 3, 6, 6);
       }
     }
 
-    // 5. Aircraft trails & rotated aircraft glyphs + collision-avoiding data tags
+    // Aircraft trails, rotated silhouettes, and collision-avoiding tags
     const placedTagBoxes: { x: number; y: number; w: number; h: number }[] = [];
+    const acScaleBoost = Math.min(1.5, Math.max(0.9, Math.sqrt(zoom)));
 
     for (const ac of snapshot.aircraft) {
       const color = stateColor(ac);
       const isSelected = ac.flightId === selectedFlightId;
 
-      // Fading position trail
       if (showTrails && ac.trail.length > 1) {
         for (let i = 0; i < ac.trail.length - 1; i++) {
           const p0 = ac.trail[i];
           const p1 = ac.trail[i + 1];
-          const alpha = ((i + 1) / ac.trail.length) * 0.55;
+          const alpha = ((i + 1) / ac.trail.length) * 0.45;
           ctx.strokeStyle =
-            color === '#DC2626'
-              ? `rgba(220,38,38,${alpha})`
-              : color === '#D97706'
-              ? `rgba(217,119,6,${alpha})`
+            color === '#EF4444'
+              ? `rgba(239,68,68,${alpha})`
+              : color === '#F59E0B'
+              ? `rgba(245,158,11,${alpha})`
               : color === '#38BDF8'
               ? `rgba(56,189,248,${alpha})`
-              : `rgba(22,163,74,${alpha})`;
-          ctx.lineWidth = isSelected ? 2.5 : 1.75;
+              : `rgba(16,185,129,${alpha})`;
+          ctx.lineWidth = isSelected ? 2 : 1.5;
           ctx.beginPath();
-          ctx.moveTo(mapX(p0.x), mapY(p0.y));
-          ctx.lineTo(mapX(p1.x), mapY(p1.y));
+          ctx.moveTo(toScreenX(p0.x), toScreenY(p0.y));
+          ctx.lineTo(toScreenX(p1.x), toScreenY(p1.y));
           ctx.stroke();
         }
       }
 
-      const px = mapX(ac.x);
-      const py = mapY(ac.y);
+      const px = toScreenX(ac.x);
+      const py = toScreenY(ac.y);
+      if (px < -40 || px > w + 40 || py < -40 || py > h + 40) continue;
 
-      // Selection ring
       if (isSelected) {
-        ctx.strokeStyle = '#F8FAFC';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#E5E7EB';
+        ctx.lineWidth = 1.25;
         ctx.beginPath();
-        ctx.arc(px, py, 12, 0, Math.PI * 2);
+        ctx.arc(px, py, 12 * acScaleBoost, 0, Math.PI * 2);
         ctx.stroke();
       }
 
-      // Rotated aircraft silhouette
       ctx.save();
       ctx.translate(px, py);
       ctx.rotate((ac.headingDeg * Math.PI) / 180);
-      const scale = ac.icaoCode === 'F' ? 1.25 : ac.icaoCode === 'E' ? 1.1 : 0.92;
+      const scale = (ac.icaoCode === 'F' ? 1.22 : ac.icaoCode === 'E' ? 1.08 : 0.92) * acScaleBoost;
       ctx.scale(scale, scale);
       ctx.fillStyle = color;
-      ctx.strokeStyle = '#0F172A';
+      ctx.strokeStyle = '#0F1115';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(8, 0); // nose
-      ctx.lineTo(2, -2);
-      ctx.lineTo(-1, -8); // left wing
-      ctx.lineTo(-3, -8);
-      ctx.lineTo(-2, -2);
-      ctx.lineTo(-7, -1.5);
-      ctx.lineTo(-9, -4); // tail
-      ctx.lineTo(-10, -4);
+      ctx.moveTo(9, 0);
+      ctx.lineTo(2.5, -1.6);
+      ctx.lineTo(-1, -8.5);
+      ctx.lineTo(-3, -8.5);
+      ctx.lineTo(-2, -1.6);
+      ctx.lineTo(-7, -1.2);
+      ctx.lineTo(-9.5, -3.8);
+      ctx.lineTo(-10.5, -3.8);
       ctx.lineTo(-9, 0);
-      ctx.lineTo(-10, 4);
-      ctx.lineTo(-9, 4);
-      ctx.lineTo(-7, 1.5);
-      ctx.lineTo(-2, 2);
-      ctx.lineTo(-3, 8); // right wing
-      ctx.lineTo(-1, 8);
-      ctx.lineTo(2, 2);
+      ctx.lineTo(-10.5, 3.8);
+      ctx.lineTo(-9.5, 3.8);
+      ctx.lineTo(-7, 1.2);
+      ctx.lineTo(-2, 1.6);
+      ctx.lineTo(-3, 8.5);
+      ctx.lineTo(-1, 8.5);
+      ctx.lineTo(2.5, 1.6);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
       ctx.restore();
 
-      // Collision-avoiding data tag
-      const tagW = 86;
-      const tagH = 26;
+      const tagW = 94;
+      const tagH = 25;
       const offsets = [
-        [12, -28],
-        [12, 8],
-        [-96, -28],
-        [-96, 8],
-        [12, -56],
-        [-96, -56],
-        [12, 36],
-        [-96, 36],
+        [13, -28],
+        [13, 8],
+        [-106, -28],
+        [-106, 8],
+        [13, -55],
+        [-106, -55],
+        [13, 35],
+        [-106, 35],
       ];
-      let tagX = px + 12;
+      let tagX = px + 13;
       let tagY = py - 28;
       for (const [ox, oy] of offsets) {
-        const cx = Math.max(4, Math.min(size.width - tagW - 4, px + ox));
-        const cy = Math.max(4, Math.min(size.height - tagH - 4, py + oy));
+        const cx = Math.max(4, Math.min(w - tagW - 4, px + ox));
+        const cy = Math.max(4, Math.min(h - tagH - 4, py + oy));
         const hits = placedTagBoxes.some(
           (b) => cx < b.x + b.w && cx + tagW > b.x && cy < b.y + b.h && cy + tagH > b.y,
         );
@@ -443,51 +657,83 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
       }
       placedTagBoxes.push({ x: tagX, y: tagY, w: tagW, h: tagH });
 
-      // Leader line
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.lineWidth = 0.8;
+      ctx.strokeStyle = 'rgba(156, 163, 175, 0.45)';
+      ctx.lineWidth = 0.75;
       ctx.beginPath();
       ctx.moveTo(px, py);
       ctx.lineTo(tagX + (tagX > px ? 0 : tagW), tagY + tagH / 2);
       ctx.stroke();
 
-      // Tag box
-      ctx.fillStyle = isSelected ? 'rgba(15, 23, 42, 0.96)' : 'rgba(15, 23, 42, 0.84)';
-      ctx.strokeStyle = isSelected ? '#38BDF8' : 'rgba(71, 85, 105, 0.65)';
+      ctx.fillStyle = isSelected ? 'rgba(15, 17, 21, 0.94)' : 'rgba(15, 17, 21, 0.82)';
+      ctx.strokeStyle = isSelected ? '#38BDF8' : '#262B36';
       ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(tagX, tagY, tagW, tagH, 3);
-      ctx.fill();
-      ctx.stroke();
+      ctx.fillRect(tagX, tagY, tagW, tagH);
+      ctx.strokeRect(tagX, tagY, tagW, tagH);
 
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `600 9.5px "JetBrains Mono", monospace`;
+      ctx.fillStyle = '#F3F4F6';
+      ctx.font = `600 9px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
-      ctx.fillText(`${ac.callsign} ${ac.aircraftType}`, tagX + 4, tagY + 10);
+      ctx.fillText(`${ac.callsign}|${ac.aircraftType}`, tagX + 4, tagY + 10);
 
-      ctx.fillStyle = '#94A3B8';
+      ctx.fillStyle = '#9CA3AF';
       ctx.font = `400 8.5px "JetBrains Mono", monospace`;
-      ctx.fillText(`${ac.speedKt}kt ${ac.altitudeFt}ft`, tagX + 4, tagY + 21);
+      ctx.fillText(`${ac.speedKt}kt|${shortStateLabel(ac.state)}`, tagX + 4, tagY + 20);
     }
 
-    // Hover label for ground vehicle
     if (hoveredVehicle) {
-      const vx = mapX(hoveredVehicle.x);
-      const vy = mapY(hoveredVehicle.y);
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-      ctx.strokeStyle = '#64748B';
+      const vx = toScreenX(hoveredVehicle.x);
+      const vy = toScreenY(hoveredVehicle.y);
+      ctx.fillStyle = '#0F1115';
+      ctx.strokeStyle = '#262B36';
       ctx.fillRect(vx + 8, vy - 18, 74, 16);
       ctx.strokeRect(vx + 8, vy - 18, 74, 16);
-      ctx.fillStyle = '#E2E8F0';
+      ctx.fillStyle = '#E5E7EB';
       ctx.font = `500 9px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
       ctx.fillText(hoveredVehicle.label, vx + 12, vy - 7);
     }
 
     ctx.restore();
-  }, [size, snapshot, sim, selectedFlightId, showRouteOverlay, showTrails, showVehicles, hoveredVehicle, nodeMap]);
+  }, [
+    airport,
+    size,
+    zoom,
+    pan,
+    snapshot,
+    sim,
+    selectedFlightId,
+    showRouteOverlay,
+    showTrails,
+    showVehicles,
+    hoveredVehicle,
+    nodeMap,
+    irlBaselineFlight,
+  ]);
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: pan.x,
+      origPanY: pan.y,
+      moved: false,
+    };
+  };
+
+  const handleMouseUp = () => {
+    if (dragRef.current.active && dragRef.current.moved) {
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 30);
+    }
+    dragRef.current.active = false;
+  };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (suppressClickRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -499,7 +745,9 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
     let closest: LiveAircraftState | null = null;
     let minDist = 28;
     for (const ac of snapshot.aircraft) {
-      const d = Math.hypot(ac.x * sx - cx, ac.y * sy - cy);
+      const screenX = ac.x * sx * zoom + pan.x;
+      const screenY = ac.y * sy * zoom + pan.y;
+      const d = Math.hypot(screenX - cx, screenY - cy);
       if (d < minDist) {
         minDist = d;
         closest = ac;
@@ -509,6 +757,22 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
   };
 
   const handleCanvasMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (dragRef.current.active) {
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      if (Math.hypot(dx, dy) > 4) {
+        dragRef.current.moved = true;
+      }
+      if (dragRef.current.moved) {
+        setView((prev) => ({
+          ...prev,
+          panX: dragRef.current.origPanX + dx,
+          panY: dragRef.current.origPanY + dy,
+        }));
+      }
+      return;
+    }
+
     if (!showVehicles) {
       if (hoveredVehicle) setHoveredVehicle(null);
       return;
@@ -523,7 +787,9 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
 
     let found: LiveVehicleState | null = null;
     for (const v of snapshot.vehicles) {
-      if (Math.hypot(v.x * sx - cx, v.y * sy - cy) < 12) {
+      const vx = v.x * sx * zoom + pan.x;
+      const vy = v.y * sy * zoom + pan.y;
+      if (Math.hypot(vx - cx, vy - cy) < 14) {
         found = v;
         break;
       }
@@ -538,12 +804,57 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
       <canvas
         ref={canvasRef}
         data-testid="airfield-canvas"
+        data-zoom={zoom.toFixed(2)}
+        onMouseDown={handleMouseDown}
+        onMouseUp={handleMouseUp}
         onClick={handleCanvasClick}
         onMouseMove={handleCanvasMove}
-        onMouseLeave={() => setHoveredVehicle(null)}
+        onMouseLeave={() => {
+          handleMouseUp();
+          setHoveredVehicle(null);
+        }}
         style={{ width: size.width, height: size.height }}
-        className="block rounded-md border border-slate-800 cursor-crosshair bg-slate-950"
+        className="block rounded border border-[#262B36] cursor-grab active:cursor-grabbing bg-[#0F1115]"
       />
+
+      {/* Nocturnal Tower Zoom & Fit Controls */}
+      <div
+        data-testid="schematic-zoom-controls"
+        className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 p-1 rounded border border-[#262B36] bg-[#0F1115]/90"
+      >
+        <button
+          type="button"
+          aria-label="Schematic zoom out"
+          onClick={() => applyZoomFactor(1 / 1.25, size.width / 2, size.height / 2)}
+          className="p-1 rounded text-[#D1D5DB] hover:bg-[#1E232D] hover:text-white transition-colors"
+        >
+          <ZoomOut className="w-3.5 h-3.5" />
+        </button>
+        <span
+          data-testid="schematic-zoom-level"
+          className="px-1.5 text-[11px] font-mono tabular-nums text-[#D1D5DB] min-w-[42px] text-center"
+        >
+          {Math.round(zoom * 100)}%
+        </span>
+        <button
+          type="button"
+          aria-label="Schematic zoom in"
+          onClick={() => applyZoomFactor(1.25, size.width / 2, size.height / 2)}
+          className="p-1 rounded text-[#D1D5DB] hover:bg-[#1E232D] hover:text-white transition-colors"
+        >
+          <ZoomIn className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label="Schematic fit view"
+          onClick={() => {
+            setView({ zoom: 1, panX: 0, panY: 0 });
+          }}
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border-l border-[#262B36] text-[10px] font-mono text-[#9CA3AF] hover:text-white transition-colors"
+        >
+          <Maximize2 className="w-3 h-3" /> Fit
+        </button>
+      </div>
     </div>
   );
 };

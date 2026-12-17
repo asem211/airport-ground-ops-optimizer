@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from .models import WAKE_SEPARATION_SEC
+
+
+def _solve_exact_window(
+    items: List[Dict[str, Any]],
+    init_ttot: int,
+    init_wake: Optional[str],
+    start_pos: int,
+    max_shift: int,
+) -> List[Dict[str, Any]]:
+    best_cost = float("inf")
+    best_seq = list(items)
+    n = len(items)
+    used = [False] * n
+    curr_seq: List[Dict[str, Any]] = []
+
+    def dfs(depth: int, prev_ttot: int, prev_wake: Optional[str], cost_acc: float) -> None:
+        nonlocal best_cost, best_seq
+        if cost_acc >= best_cost:
+            return
+        if depth == n:
+            best_cost = cost_acc
+            best_seq = list(curr_seq)
+            return
+        target_pos = start_pos + depth
+        for i in range(n):
+            if used[i]:
+                continue
+            item = items[i]
+            if abs(target_pos - item["origIdx"]) > max_shift:
+                continue
+            sep = WAKE_SEPARATION_SEC[prev_wake][item["wakeCategory"]] if prev_wake else 0
+            ttot = max(item["earliestTakeoffSec"], prev_ttot + sep)
+            delay = max(0, ttot - item["scheduledTakeoffSec"])
+            step_cost = delay + (ttot - item["earliestTakeoffSec"]) * 0.25
+
+            used[i] = True
+            curr_seq.append(item)
+            dfs(depth + 1, ttot, item["wakeCategory"], cost_acc + step_cost)
+            curr_seq.pop()
+            used[i] = False
+
+    dfs(0, init_ttot, init_wake, 0.0)
+    return best_seq
+
+
+def sequence_departures(
+    candidates: List[Dict[str, Any]],
+    mode: str,
+) -> List[Dict[str, Any]]:
+    """
+    Sequence departures per runway subject to ICAO wake separation matrix S(i,j):
+    - B0_NAIVE: strict FIFO
+    - B1_HEURISTIC: greedy lookahead (window 3)
+    - OPTIMIZER / OPTIMIZER_ML: windowed exact branch-and-bound with max_shift <= 3
+    """
+    by_runway: Dict[str, List[Dict[str, Any]]] = {}
+    for c in candidates:
+        by_runway.setdefault(c["runwayId"], []).append(c)
+
+    results: List[Dict[str, Any]] = []
+
+    for rwy_id, items in by_runway.items():
+        fifo = sorted(items, key=lambda x: x["earliestTakeoffSec"])
+
+        if mode == "B0_NAIVE":
+            last_ttot = -9999
+            last_wake: Optional[str] = None
+            for item in fifo:
+                sep = WAKE_SEPARATION_SEC[last_wake][item["wakeCategory"]] if last_wake else 0
+                ttot = max(item["earliestTakeoffSec"], last_ttot + sep)
+                results.append(
+                    {
+                        "flightId": item["flightId"],
+                        "runwayId": rwy_id,
+                        "ttotSec": ttot,
+                        "delaySec": max(0, ttot - item["scheduledTakeoffSec"]),
+                    }
+                )
+                last_ttot = ttot
+                last_wake = item["wakeCategory"]
+            continue
+
+        if mode == "B1_HEURISTIC":
+            remaining = list(fifo)
+            last_ttot = -9999
+            last_wake = None
+            while remaining:
+                window_size = min(3, len(remaining))
+                best_idx = 0
+                best_ttot = 10**12
+                for i in range(window_size):
+                    cand = remaining[i]
+                    sep = WAKE_SEPARATION_SEC[last_wake][cand["wakeCategory"]] if last_wake else 0
+                    ttot = max(cand["earliestTakeoffSec"], last_ttot + sep)
+                    if ttot < best_ttot:
+                        best_ttot = ttot
+                        best_idx = i
+                chosen = remaining.pop(best_idx)
+                results.append(
+                    {
+                        "flightId": chosen["flightId"],
+                        "runwayId": rwy_id,
+                        "ttotSec": best_ttot,
+                        "delaySec": max(0, best_ttot - chosen["scheduledTakeoffSec"]),
+                    }
+                )
+                last_ttot = best_ttot
+                last_wake = chosen["wakeCategory"]
+            continue
+
+        # OPTIMIZER / OPTIMIZER_ML: Sliding window exact search (window=6, bounded shift=3)
+        remaining = [{**c, "origIdx": idx} for idx, c in enumerate(fifo)]
+        last_ttot = -9999
+        last_wake = None
+        pos = 0
+
+        while remaining:
+            w_len = min(6, len(remaining))
+            window_slice = remaining[:w_len]
+            best_order = _solve_exact_window(window_slice, last_ttot, last_wake, pos, 3)
+            picked = best_order[0]
+            sep = WAKE_SEPARATION_SEC[last_wake][picked["wakeCategory"]] if last_wake else 0
+            ttot = max(picked["earliestTakeoffSec"], last_ttot + sep)
+
+            results.append(
+                {
+                    "flightId": picked["flightId"],
+                    "runwayId": rwy_id,
+                    "ttotSec": ttot,
+                    "delaySec": max(0, ttot - picked["scheduledTakeoffSec"]),
+                }
+            )
+            last_ttot = ttot
+            last_wake = picked["wakeCategory"]
+            pos += 1
+            for idx, r in enumerate(remaining):
+                if r["flightId"] == picked["flightId"]:
+                    remaining.pop(idx)
+                    break
+
+    return results

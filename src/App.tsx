@@ -2,26 +2,44 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   AlertTriangle,
+  Bookmark,
   CloudUpload,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   SkipForward,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
+import {
+  buildScenarioOnBackend,
+  enrichAirportGeoOnBackend,
+  fetchAirportsCatalog,
+  fetchScenarioPresets,
+  runSimulationOnBackend,
+} from './api/backendClient';
 import { AirfieldCanvas } from './components/AirfieldCanvas';
+import { AirportBuilderView } from './components/AirportBuilderView';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CloudWorkspaceView } from './components/CloudWorkspaceView';
 import { GateGantt } from './components/GateGantt';
+import { GeographicAirfieldMap } from './components/GeographicAirfieldMap';
+import { IrlCompareView } from './components/IrlCompareView';
+import { SavedScenariosDrawer } from './components/SavedScenariosDrawer';
 import { ValidatorView } from './components/ValidatorView';
 import { formatSimClock, formatSimShort } from './components/formatTime';
-import { DEMO_AIRPORT, SCENARIO_PRESETS, buildScenarioConfig } from './core/data';
-import { runSimulation } from './core/simulation';
 import type {
+  AirportDefinition,
   BenchmarkSuiteResult,
+  IrlComparisonResult,
+  IrlDecisionDiff,
   PlannerMode,
+  SavedScenarioLibraryItem,
   ScenarioConfig,
+  ScenarioPresetMeta,
   SimulationResult,
+  WakeCategory,
 } from './core/types';
 import { auth, googleProvider } from './firebase';
 import {
@@ -31,13 +49,15 @@ import {
   saveBenchmarkSuiteToCloud,
   saveScenarioToCloud,
   saveSimulationRunToCloud,
-  scenarioConfigFromCloud,
   type CloudBenchmarkRecord,
   type CloudRunRecord,
   type CloudScenarioRecord,
 } from './services/cloudStore';
 
-type NavTab = 'airfield' | 'benchmarks' | 'validator' | 'cloud';
+type NavTab = 'airfield' | 'builder' | 'irl' | 'benchmarks' | 'validator' | 'cloud';
+type MapMode = 'schematic' | 'geo';
+
+const CUSTOM_AIRPORTS_KEY = 'aeroturn_custom_airports_v1';
 
 const MODE_OPTIONS: { id: PlannerMode; label: string }[] = [
   { id: 'B0_NAIVE', label: 'B0 Naive' },
@@ -46,44 +66,80 @@ const MODE_OPTIONS: { id: PlannerMode; label: string }[] = [
   { id: 'OPTIMIZER_ML', label: 'Optimizer + ML' },
 ];
 
+const FALLBACK_WAKE_SEP: Record<WakeCategory, Record<WakeCategory, number>> = {
+  J: { J: 120, H: 120, M: 180 },
+  H: { J: 96, H: 96, M: 120 },
+  M: { J: 72, H: 72, M: 72 },
+};
+
+function loadCustomAirports(): AirportDefinition[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_AIRPORTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as AirportDefinition[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomAirport(airport: AirportDefinition): AirportDefinition[] {
+  const existing = loadCustomAirports().filter((a) => a.id !== airport.id);
+  const updated = [airport, ...existing];
+  if (typeof window !== 'undefined' && window.localStorage) {
+    window.localStorage.setItem(CUSTOM_AIRPORTS_KEY, JSON.stringify(updated));
+  }
+  return updated;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('airfield');
-  const [scenario, setScenario] = useState<ScenarioConfig>(() =>
-    buildScenarioConfig('peak_bank'),
-  );
-  const [plannerMode, setPlannerMode] = useState<PlannerMode>('OPTIMIZER');
+  const [airportPresets, setAirportPresets] = useState<AirportDefinition[]>([]);
+  const [scenarioPresets, setScenarioPresets] = useState<ScenarioPresetMeta[]>([]);
+  const [wakeSeparationSec, setWakeSeparationSec] =
+    useState<Record<WakeCategory, Record<WakeCategory, number>>>(FALLBACK_WAKE_SEP);
 
-  // Previous simulation reference for rolling-horizon replanning
-  const [replanOrigin, setReplanOrigin] = useState<{
-    prev: SimulationResult;
-    atSec: number;
+  const [customAirports, setCustomAirports] = useState<AirportDefinition[]>(() => loadCustomAirports());
+  const allAirports = useMemo(
+    () => [
+      ...airportPresets,
+      ...customAirports.filter((c) => !airportPresets.some((p) => p.id === c.id)),
+    ],
+    [airportPresets, customAirports],
+  );
+
+  const [selectedAirportId, setSelectedAirportId] = useState<string>('eddm');
+  const activeAirport = useMemo(
+    () => allAirports.find((a) => a.id === selectedAirportId) ?? allAirports[0] ?? null,
+    [allAirports, selectedAirportId],
+  );
+
+  const [scenario, setScenario] = useState<ScenarioConfig | null>(null);
+  const [plannerMode, setPlannerMode] = useState<PlannerMode>('OPTIMIZER');
+  const [mapMode, setMapMode] = useState<MapMode>('schematic');
+  const [basemapOpacity, setBasemapOpacity] = useState<number>(0.78);
+  const [savedDrawerOpen, setSavedDrawerOpen] = useState(false);
+
+  // Backend-computed simulation artifacts
+  const [simState, setSimState] = useState<SimulationResult | null>(null);
+  const [baselineB0State, setBaselineB0State] = useState<SimulationResult | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [isComputing, setIsComputing] = useState<boolean>(true);
+  const simReqIdRef = useRef(0);
+
+  const [irlCompareState, setIrlCompareState] = useState<{
+    comparison: IrlComparisonResult;
+    diff: IrlDecisionDiff;
   } | null>(null);
 
-  const sim = useMemo(
-    () =>
-      runSimulation(
-        scenario,
-        plannerMode,
-        DEMO_AIRPORT,
-        replanOrigin?.prev,
-        replanOrigin?.atSec,
-      ),
-    [scenario, plannerMode, replanOrigin],
-  );
+  const sim = irlCompareState ? irlCompareState.comparison.optSim : simState;
+  const baselineB0 = irlCompareState ? irlCompareState.comparison.irlSim : baselineB0State;
 
-  // Baseline B0 reference on exact same scenario for honest KPI delta
-  const baselineB0 = useMemo(
-    () => runSimulation(scenario, 'B0_NAIVE', DEMO_AIRPORT),
-    [scenario],
-  );
-
-  // Playback state (60fps interpolation)
-  const [simTimeSec, setSimTimeSec] = useState<number>(() => sim.startSec + 420);
+  const [simTimeSec, setSimTimeSec] = useState<number>(720);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<number>(20);
-  const [selectedFlightId, setSelectedFlightId] = useState<string | null>(
-    () => sim.flights[0]?.flightId ?? null,
-  );
+  const [selectedFlightId, setSelectedFlightId] = useState<string | null>(null);
   const [showRouteOverlay, setShowRouteOverlay] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [showVehicles, setShowVehicles] = useState(true);
@@ -96,6 +152,115 @@ export default function App() {
   const [cloudScenarios, setCloudScenarios] = useState<CloudScenarioRecord[]>([]);
   const [cloudRuns, setCloudRuns] = useState<CloudRunRecord[]>([]);
   const [cloudBenchmarks, setCloudBenchmarks] = useState<CloudBenchmarkRecord[]>([]);
+
+  const showNotice = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  }, []);
+
+  const executeSimulation = useCallback(
+    async (params: {
+      scenario: ScenarioConfig;
+      mode: PlannerMode;
+      airport: AirportDefinition;
+      previousResult?: SimulationResult;
+      replanAtSec?: number;
+      refreshBaseline?: boolean;
+      resetClock?: boolean;
+    }) => {
+      const rid = ++simReqIdRef.current;
+      setIsComputing(true);
+      try {
+        const primaryPromise = runSimulationOnBackend({
+          scenario: params.scenario,
+          mode: params.mode,
+          airport: params.airport,
+          previousResult: params.previousResult,
+          replanAtSec: params.replanAtSec,
+        });
+
+        const needB0 = params.refreshBaseline !== false && params.mode !== 'B0_NAIVE';
+        const b0Promise = needB0
+          ? runSimulationOnBackend({
+              scenario: params.scenario,
+              mode: 'B0_NAIVE',
+              airport: params.airport,
+            })
+          : null;
+
+        const [primaryRes, b0Res] = await Promise.all([primaryPromise, b0Promise]);
+        if (rid !== simReqIdRef.current) return;
+
+        setSimState(primaryRes);
+        if (params.mode === 'B0_NAIVE') {
+          setBaselineB0State(primaryRes);
+        } else if (b0Res) {
+          setBaselineB0State(b0Res);
+        }
+
+        if (params.resetClock) {
+          setSimTimeSec(primaryRes.startSec + 420);
+          setSelectedFlightId(primaryRes.flights[0]?.flightId ?? null);
+        }
+      } catch (err) {
+        if (rid === simReqIdRef.current) {
+          showNotice(err instanceof Error ? err.message : 'Python simulation failed.');
+        }
+      } finally {
+        if (rid === simReqIdRef.current) {
+          setIsComputing(false);
+        }
+      }
+    },
+    [showNotice],
+  );
+
+  // Initial hydration from Python backend
+  useEffect(() => {
+    let cancelled = false;
+    async function boot() {
+      try {
+        const [catalog, presets] = await Promise.all([
+          fetchAirportsCatalog(),
+          fetchScenarioPresets(),
+        ]);
+        if (cancelled) return;
+
+        setAirportPresets(catalog.airports);
+        setWakeSeparationSec(catalog.wakeSeparationSec);
+        setScenarioPresets(presets);
+
+        const defaultAirport = catalog.airports[0];
+        if (!defaultAirport) {
+          throw new Error('Python backend returned an empty airport catalog.');
+        }
+        setSelectedAirportId(defaultAirport.id);
+
+        const initialCfg = await buildScenarioOnBackend('peak_bank', defaultAirport);
+        if (cancelled) return;
+        setScenario(initialCfg);
+
+        await executeSimulation({
+          scenario: initialCfg,
+          mode: 'OPTIMIZER',
+          airport: defaultAirport,
+          refreshBaseline: true,
+          resetClock: true,
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setBootError(err instanceof Error ? err.message : 'Failed to connect to Python backend.');
+          setIsComputing(false);
+        }
+      }
+    }
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [executeSimulation]);
 
   const refreshCloud = useCallback(async (u: User) => {
     if (!u.emailVerified) return;
@@ -126,8 +291,9 @@ export default function App() {
     return unsub;
   }, [refreshCloud]);
 
-  // 60fps animation loop
+  // 60fps playback loop (interpolates backend samples cleanly)
   const lastFrameRef = useRef<number | null>(null);
+  const simEndSec = sim?.endSec ?? 7200;
   useEffect(() => {
     if (!isPlaying) {
       lastFrameRef.current = null;
@@ -139,9 +305,9 @@ export default function App() {
         const dtSec = Math.min(0.1, (now - lastFrameRef.current) / 1000);
         setSimTimeSec((prev) => {
           const next = prev + dtSec * speed;
-          if (next >= sim.endSec) {
+          if (next >= simEndSec) {
             setIsPlaying(false);
-            return sim.endSec;
+            return simEndSec;
           }
           return next;
         });
@@ -151,36 +317,71 @@ export default function App() {
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, speed, sim.endSec]);
+  }, [isPlaying, speed, simEndSec]);
 
-  const showNotice = useCallback((msg: string) => {
-    setToastMessage(msg);
-    window.setTimeout(() => {
-      setToastMessage((cur) => (cur === msg ? null : cur));
-    }, 4500);
-  }, []);
+  const targetClosureRunwayId = useMemo(() => {
+    if (!activeAirport) return '26R';
+    const depCapable = activeAirport.runways.find((r) => r.usage !== 'ARRIVAL_ONLY');
+    return depCapable?.id ?? activeAirport.runways[0]?.id ?? '26R';
+  }, [activeAirport]);
 
-  const handleSelectPreset = (presetId: string) => {
-    const nextCfg = buildScenarioConfig(presetId);
-    setReplanOrigin(null);
-    setScenario(nextCfg);
+  const handleSelectAirport = async (airportId: string) => {
+    const nextAirport = allAirports.find((a) => a.id === airportId) ?? allAirports[0];
+    if (!nextAirport) return;
+    setSelectedAirportId(nextAirport.id);
+    setIrlCompareState(null);
     setIsPlaying(false);
-    setSimTimeSec(nextCfg.flights[0]?.scheduledArrivalSec ? nextCfg.flights[0].scheduledArrivalSec + 320 : 600);
-    setSelectedFlightId(nextCfg.flights[0]?.id ?? null);
+
+    const presetId =
+      scenario && scenarioPresets.some((p) => p.id === scenario.id) ? scenario.id : 'peak_bank';
+    const nextCfg = await buildScenarioOnBackend(presetId, nextAirport);
+    setScenario(nextCfg);
+    await executeSimulation({
+      scenario: nextCfg,
+      mode: plannerMode,
+      airport: nextAirport,
+      refreshBaseline: true,
+      resetClock: true,
+    });
+    showNotice(`Switched active airfield to ${nextAirport.name}.`);
   };
 
-  const handleChangeMode = (mode: PlannerMode) => {
-    setReplanOrigin(null);
+  const handleSelectPreset = async (presetId: string) => {
+    if (!activeAirport) return;
+    setIrlCompareState(null);
+    setIsPlaying(false);
+    const nextCfg = await buildScenarioOnBackend(presetId, activeAirport);
+    setScenario(nextCfg);
+    await executeSimulation({
+      scenario: nextCfg,
+      mode: plannerMode,
+      airport: activeAirport,
+      refreshBaseline: true,
+      resetClock: true,
+    });
+  };
+
+  const handleChangeMode = async (mode: PlannerMode) => {
+    if (!activeAirport || !scenario) return;
+    setIrlCompareState(null);
     setPlannerMode(mode);
+    await executeSimulation({
+      scenario,
+      mode,
+      airport: activeAirport,
+      refreshBaseline: false,
+      resetClock: false,
+    });
   };
 
-  const handleInjectDelayWave = () => {
+  const handleInjectDelayWave = async () => {
+    if (!activeAirport || !scenario || !sim) return;
+    setIrlCompareState(null);
     const trigger = Math.round(simTimeSec);
-    setReplanOrigin({ prev: sim, atSec: trigger });
-    setScenario((prev) => ({
-      ...prev,
+    const nextScenario: ScenarioConfig = {
+      ...scenario,
       disruptions: [
-        ...prev.disruptions,
+        ...scenario.disruptions,
         {
           id: `DIS_INJ_${Date.now()}`,
           kind: 'DELAY_WAVE',
@@ -191,35 +392,122 @@ export default function App() {
           description: `Operator injected +20m delay wave on 20% of arrivals after ${formatSimShort(trigger)}.`,
         },
       ],
-    }));
+    };
+    setScenario(nextScenario);
+    await executeSimulation({
+      scenario: nextScenario,
+      mode: plannerMode,
+      airport: activeAirport,
+      previousResult: sim,
+      replanAtSec: trigger,
+      refreshBaseline: true,
+      resetClock: false,
+    });
     showNotice('Rolling-horizon replan triggered (+20m delay wave injected).');
   };
 
-  const handleToggleRunwayClosure = () => {
+  const handleToggleRunwayClosure = async () => {
+    if (!activeAirport || !scenario || !sim) return;
+    setIrlCompareState(null);
     const trigger = Math.round(simTimeSec);
-    const nextClosed = scenario.closedRunwayId === '27R' ? '' : '27R';
-    setReplanOrigin({ prev: sim, atSec: trigger });
-    setScenario((prev) => ({
-      ...prev,
+    const rwyId = targetClosureRunwayId;
+    const nextClosed = scenario.closedRunwayId === rwyId ? '' : rwyId;
+    const nextScenario: ScenarioConfig = {
+      ...scenario,
       closedRunwayId: nextClosed,
       disruptions: nextClosed
         ? [
-            ...prev.disruptions,
+            ...scenario.disruptions,
             {
               id: `DIS_RWY_OP_${Date.now()}`,
               kind: 'RUNWAY_CLOSURE',
               triggerSec: trigger,
               durationSec: 3600,
-              targetRunwayId: '27R',
-              description: `Runway 27R closed at ${formatSimShort(trigger)}; traffic routed to 27L.`,
+              targetRunwayId: rwyId,
+              description: `Runway ${rwyId} closed at ${formatSimShort(trigger)}; traffic rerouted.`,
             },
           ]
-        : prev.disruptions,
-    }));
+        : scenario.disruptions.filter((d) => d.targetRunwayId !== rwyId),
+    };
+    setScenario(nextScenario);
+    await executeSimulation({
+      scenario: nextScenario,
+      mode: plannerMode,
+      airport: activeAirport,
+      previousResult: sim,
+      replanAtSec: trigger,
+      refreshBaseline: true,
+      resetClock: false,
+    });
     showNotice(
       nextClosed
-        ? 'Runway 27R closed; single-runway sequence replanned.'
-        : 'Runway 27R reopened; dual-runway operations restored.',
+        ? `Runway ${rwyId} closed; sequence replanned.`
+        : `Runway ${rwyId} reopened; multi-runway ops restored.`,
+    );
+  };
+
+  const handleSaveBuiltAirport = async (built: AirportDefinition) => {
+    const cleanId = built.id.trim() || `custom_${Date.now()}`;
+    let normalized: AirportDefinition = { ...built, id: cleanId };
+    try {
+      normalized = await enrichAirportGeoOnBackend(normalized);
+    } catch {
+      // keep provided coordinates if backend unreachable
+    }
+    const updated = saveCustomAirport(normalized);
+    setCustomAirports(updated);
+    setSelectedAirportId(normalized.id);
+    setIrlCompareState(null);
+    setIsPlaying(false);
+
+    const nextCfg = await buildScenarioOnBackend('peak_bank', normalized, { closedRunwayId: '' });
+    nextCfg.airportId = normalized.id;
+    nextCfg.closedRunwayId = '';
+    setScenario(nextCfg);
+    await executeSimulation({
+      scenario: nextCfg,
+      mode: plannerMode,
+      airport: normalized,
+      refreshBaseline: true,
+      resetClock: true,
+    });
+    setActiveTab('airfield');
+    showNotice(`Loaded custom airfield "${normalized.name}" into Live Simulation.`);
+  };
+
+  const handleLoadSavedLibraryItem = async (item: SavedScenarioLibraryItem) => {
+    const targetAirport =
+      item.airportId && item.airportId !== 'any'
+        ? allAirports.find((a) => a.id === item.airportId) ?? activeAirport
+        : activeAirport;
+    if (!targetAirport) return;
+
+    setSelectedAirportId(targetAirport.id);
+    setIrlCompareState(null);
+    setScenario(item.scenario);
+    setPlannerMode('OPTIMIZER');
+    setIsPlaying(false);
+    setActiveTab('airfield');
+    await executeSimulation({
+      scenario: item.scenario,
+      mode: 'OPTIMIZER',
+      airport: targetAirport,
+      refreshBaseline: true,
+      resetClock: true,
+    });
+    showNotice(`Loaded "${item.name}" (${item.flightCount} flights on ${item.airportIcao}).`);
+  };
+
+  const handleJumpToIrlMap = (comparison: IrlComparisonResult, diff: IrlDecisionDiff) => {
+    setIrlCompareState({ comparison, diff });
+    setPlannerMode('OPTIMIZER');
+    setIsPlaying(false);
+    setSimTimeSec(Math.max(comparison.optSim.startSec, diff.timeSec));
+    setSelectedFlightId(diff.flightId);
+    setShowRouteOverlay(true);
+    setActiveTab('airfield');
+    showNotice(
+      `Inspecting ${diff.callsign} (${diff.kind.replace('_', ' ')}): IRL ${diff.irlDecision} vs Optimizer ${diff.optimizerDecision}.`,
     );
   };
 
@@ -238,6 +526,7 @@ export default function App() {
   };
 
   const handleSaveRun = async () => {
+    if (!sim) return;
     if (!user || !user.emailVerified) {
       setActiveTab('cloud');
       showNotice('Sign in with Google to save simulation runs to Cloud Firestore.');
@@ -270,14 +559,28 @@ export default function App() {
     showNotice(`Saved "${rec.name}" to Cloud Firestore.`);
   };
 
-  const handleLoadCloudScenario = (rec: CloudScenarioRecord) => {
-    const cfg = scenarioConfigFromCloud(rec, buildScenarioConfig);
-    setReplanOrigin(null);
+  const handleLoadCloudScenario = async (rec: CloudScenarioRecord) => {
+    if (!activeAirport) return;
+    const cfg = await buildScenarioOnBackend(rec.basePresetId, activeAirport, {
+      name: rec.name,
+      description: rec.description,
+      seed: rec.seed,
+      windDirectionDeg: rec.windDirectionDeg,
+      flightCount: rec.flightCount,
+      delayRatePct: rec.delayRatePct,
+      closedRunwayId: rec.closedRunwayId,
+    });
+    setIrlCompareState(null);
     setScenario(cfg);
     setIsPlaying(false);
-    setSimTimeSec(cfg.flights[0]?.scheduledArrivalSec ? cfg.flights[0].scheduledArrivalSec + 320 : 600);
-    setSelectedFlightId(cfg.flights[0]?.id ?? null);
     setActiveTab('airfield');
+    await executeSimulation({
+      scenario: cfg,
+      mode: plannerMode,
+      airport: activeAirport,
+      refreshBaseline: true,
+      resetClock: true,
+    });
     showNotice(`Loaded cloud scenario "${rec.name}".`);
   };
 
@@ -292,68 +595,106 @@ export default function App() {
   };
 
   const selectedFlight = useMemo(
-    () => sim.flights.find((f) => f.flightId === selectedFlightId) ?? null,
-    [sim.flights, selectedFlightId],
+    () => sim?.flights.find((f) => f.flightId === selectedFlightId) ?? null,
+    [sim, selectedFlightId],
   );
 
-  // Upcoming departures queue around current sim time
+  const irlBaselineFlight = useMemo(() => {
+    if (!irlCompareState || !selectedFlightId) return null;
+    return irlCompareState.comparison.irlSim.flights.find((f) => f.flightId === selectedFlightId) ?? null;
+  }, [irlCompareState, selectedFlightId]);
+
   const upcomingDepartures = useMemo(() => {
+    if (!sim) return [];
     return [...sim.flights]
       .filter((f) => f.ttotSec >= simTimeSec - 120)
       .sort((a, b) => a.ttotSec - b.ttotSec)
       .slice(0, 8);
-  }, [sim.flights, simTimeSec]);
+  }, [sim, simTimeSec]);
 
-  const delayDeltaVsB0 = Number(
-    (sim.kpis.totalDelayMin - baselineB0.kpis.totalDelayMin).toFixed(1),
-  );
-  const taxiDeltaVsB0 = Number(
-    (sim.kpis.avgTaxiOutMin - baselineB0.kpis.avgTaxiOutMin).toFixed(2),
-  );
+  const delayDeltaVsB0 =
+    sim && baselineB0 ? Number((sim.kpis.totalDelayMin - baselineB0.kpis.totalDelayMin).toFixed(1)) : 0;
+  const taxiDeltaVsB0 =
+    sim && baselineB0 ? Number((sim.kpis.avgTaxiOutMin - baselineB0.kpis.avgTaxiOutMin).toFixed(2)) : 0;
+
+  const navItems: { id: NavTab; label: string; shortLabel: string }[] = [
+    { id: 'airfield', label: 'Live Airfield', shortLabel: 'Airfield' },
+    { id: 'builder', label: 'Airport Builder', shortLabel: 'Builder' },
+    { id: 'irl', label: 'IRL Replay & Compare', shortLabel: 'IRL Compare' },
+    { id: 'benchmarks', label: 'Benchmarks & ML', shortLabel: 'Benchmarks' },
+    { id: 'validator', label: 'Plan Validator', shortLabel: 'Validator' },
+    { id: 'cloud', label: 'Cloud Archive', shortLabel: 'Cloud' },
+  ];
+
+  if (!activeAirport || !scenario || !sim) {
+    return (
+      <div className="min-h-screen bg-[#0F1115] text-[#F3F4F6] flex flex-col items-center justify-center px-4">
+        <div className="border border-[#262B36] bg-[#161920] rounded p-6 max-w-md w-full space-y-3 text-center">
+          <div className="text-base font-bold tracking-tight">AeroTurn</div>
+          {bootError ? (
+            <p className="text-xs text-[#FCA5A5]">{bootError}</p>
+          ) : (
+            <div className="flex items-center justify-center gap-2 text-xs font-mono text-[#9CA3AF]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#38BDF8]" />
+              <span>Initializing Python simulation & WGS84 geospatial artifacts...</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Top Bar Contract: 3 exact zones separated by gap-8 */}
-      <header className="border-b border-slate-800 bg-slate-950/95 sticky top-0 z-30">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
-          <button
-            type="button"
-            onClick={() => setActiveTab('airfield')}
-            className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0 font-display"
-          >
-            AeroTurn
-          </button>
+    <div className="min-h-screen bg-[#0F1115] text-[#F3F4F6] flex flex-col">
+      {/* Top Bar: Nocturnal Tower Navigation */}
+      <header className="border-b border-[#262B36] bg-[#161920] sticky top-0 z-[1100]">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('airfield')}
+              className="text-base font-bold tracking-tight text-[#F3F4F6] whitespace-nowrap shrink-0"
+            >
+              AeroTurn
+            </button>
+            <span className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] font-mono bg-[#0F1115] border border-[#262B36] text-[#9CA3AF] rounded">
+              {activeAirport.icao || activeAirport.iata}
+            </span>
+          </div>
 
-          <nav aria-label="Primary" className="hidden md:flex items-center gap-6">
-            {(
-              [
-                ['airfield', 'Live Airfield'],
-                ['benchmarks', 'Benchmarks & ML'],
-                ['validator', 'Plan Validator'],
-                ['cloud', 'Cloud Archive'],
-              ] as const
-            ).map(([tabId, label]) => (
+          <nav aria-label="Primary" className="hidden lg:flex items-center gap-5">
+            {navItems.map((item) => (
               <button
-                key={tabId}
+                key={item.id}
                 type="button"
-                onClick={() => setActiveTab(tabId)}
-                className={`text-sm font-medium transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 ${
-                  activeTab === tabId
-                    ? 'text-sky-400 border-sky-400'
-                    : 'text-slate-400 border-transparent hover:text-slate-100'
+                onClick={() => setActiveTab(item.id)}
+                className={`text-xs font-medium transition-colors whitespace-nowrap shrink-0 py-1.5 border-b-2 ${
+                  activeTab === item.id
+                    ? 'text-[#38BDF8] border-[#38BDF8]'
+                    : 'text-[#9CA3AF] border-transparent hover:text-[#F3F4F6]'
                 }`}
               >
-                {label}
+                {item.label}
               </button>
             ))}
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSavedDrawerOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bookmark className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span className="hidden sm:inline">Saved Scenarios</span>
+              <span className="sm:hidden">Saved</span>
+            </button>
+
             {user ? (
               <button
                 type="button"
                 onClick={() => setActiveTab('cloud')}
-                className="px-4 py-2 text-xs font-medium rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-100 transition-colors whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#F3F4F6] transition-colors whitespace-nowrap shrink-0"
               >
                 {user.displayName?.split(' ')[0] || 'Account'}
               </button>
@@ -361,38 +702,31 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleSignIn}
-                className="px-4 py-2 text-xs font-semibold rounded-md bg-sky-600 hover:bg-sky-500 text-white transition-colors whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 text-xs font-semibold rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white transition-colors whitespace-nowrap shrink-0"
               >
-                Sign in with Google
+                Sign in
               </button>
             )}
           </div>
         </div>
 
-        {/* Mobile navigation row (< md) */}
+        {/* Mobile / Tablet Navigation Row */}
         <nav
           aria-label="Mobile sections"
-          className="md:hidden border-t border-slate-800/80 px-4 py-1.5 flex items-center justify-between gap-2 overflow-x-auto"
+          className="lg:hidden border-t border-[#262B36] px-4 py-1.5 flex items-center gap-2 overflow-x-auto"
         >
-          {(
-            [
-              ['airfield', 'Airfield'],
-              ['benchmarks', 'Benchmarks'],
-              ['validator', 'Validator'],
-              ['cloud', 'Cloud'],
-            ] as const
-          ).map(([tabId, label]) => (
+          {navItems.map((item) => (
             <button
-              key={tabId}
+              key={item.id}
               type="button"
-              onClick={() => setActiveTab(tabId)}
+              onClick={() => setActiveTab(item.id)}
               className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === tabId
-                  ? 'bg-sky-600/20 text-sky-300'
-                  : 'text-slate-400 hover:text-slate-100'
+                activeTab === item.id
+                  ? 'bg-[#2563EB] text-white'
+                  : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
               }`}
             >
-              {label}
+              {item.shortLabel}
             </button>
           ))}
         </nav>
@@ -402,18 +736,18 @@ export default function App() {
         data-state={isPlaying ? 'playing' : 'paused'}
         data-mode={plannerMode}
         data-sim-time={Math.round(simTimeSec)}
-        className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5"
+        className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4 space-y-4"
       >
         {toastMessage && (
           <div
             role="status"
-            className="border border-sky-700/60 bg-sky-950/50 text-sky-200 px-4 py-2.5 rounded-md text-xs flex items-center justify-between"
+            className="border border-[#262B36] bg-[#161920] text-[#D1D5DB] px-4 py-2 rounded text-xs flex items-center justify-between"
           >
             <span>{toastMessage}</span>
             <button
               type="button"
               onClick={() => setToastMessage(null)}
-              className="text-sky-300 hover:text-white ml-4"
+              className="text-[#9CA3AF] hover:text-white ml-4"
             >
               Dismiss
             </button>
@@ -422,42 +756,65 @@ export default function App() {
 
         {activeTab === 'airfield' && (
           <>
-            {/* Workspace Control Toolbar */}
+            {/* Simulation Controls Toolbar */}
             <section
               aria-label="Simulation Controls"
-              className="border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-4"
+              className="border border-[#262B36] bg-[#161920] rounded px-4 py-3 flex flex-wrap items-center justify-between gap-3"
             >
-              <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-                <label className="flex items-center gap-2 text-xs text-slate-300 w-full sm:w-auto">
-                  <span className="text-slate-400">Scenario</span>
+              <div className="flex flex-wrap items-center gap-2.5 w-full xl:w-auto">
+                <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
+                  <span>Airport</span>
+                  <select
+                    aria-label="Airport preset"
+                    value={activeAirport.id}
+                    onChange={(e) => void handleSelectAirport(e.target.value)}
+                    className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs font-mono text-[#F3F4F6] max-w-[210px]"
+                  >
+                    {allAirports.map((ap) => {
+                      const code = ap.icao || ap.iata;
+                      const label = ap.name.startsWith(code) ? ap.name : `${code} — ${ap.name}`;
+                      return (
+                        <option key={ap.id} value={ap.id}>
+                          {label}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
+                  <span>Traffic</span>
                   <select
                     aria-label="Scenario preset"
                     value={scenario.id}
-                    onChange={(e) => handleSelectPreset(e.target.value)}
-                    className="flex-1 sm:flex-initial bg-slate-950 border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                    onChange={(e) => void handleSelectPreset(e.target.value)}
+                    className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs text-[#F3F4F6]"
                   >
-                    {SCENARIO_PRESETS.map((p) => (
+                    {scenarioPresets.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
                       </option>
                     ))}
+                    {!scenarioPresets.some((p) => p.id === scenario.id) && (
+                      <option value={scenario.id}>{scenario.name}</option>
+                    )}
                   </select>
                 </label>
 
                 <div
                   role="group"
                   aria-label="Planner mode"
-                  className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-md w-full sm:w-auto"
+                  className="grid grid-cols-2 sm:flex items-center gap-1 p-0.5 bg-[#0F1115] border border-[#262B36] rounded w-full sm:w-auto"
                 >
                   {MODE_OPTIONS.map((m) => (
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => handleChangeMode(m.id)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                      onClick={() => void handleChangeMode(m.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                         plannerMode === m.id
-                          ? 'bg-sky-600 text-white'
-                          : 'text-slate-400 hover:text-slate-100'
+                          ? 'bg-[#2563EB] text-white'
+                          : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
                       }`}
                     >
                       {m.label}
@@ -467,11 +824,11 @@ export default function App() {
               </div>
 
               {/* Playback & Clock */}
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setIsPlaying((p) => !p)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-[#10B981] hover:bg-[#059669] text-[#0F1115] transition-colors whitespace-nowrap shrink-0"
                 >
                   {isPlaying ? (
                     <>
@@ -487,10 +844,8 @@ export default function App() {
                 <button
                   type="button"
                   aria-label="Step forward 30 seconds"
-                  onClick={() =>
-                    setSimTimeSec((t) => Math.min(sim.endSec, t + 30))
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => setSimTimeSec((t) => Math.min(sim.endSec, t + 30))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] whitespace-nowrap shrink-0"
                 >
                   <SkipForward className="w-3.5 h-3.5" /> +30s
                 </button>
@@ -502,7 +857,7 @@ export default function App() {
                     setIsPlaying(false);
                     setSimTimeSec(sim.startSec + 420);
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" /> Reset
                 </button>
@@ -511,7 +866,7 @@ export default function App() {
                   aria-label="Playback speed"
                   value={speed}
                   onChange={(e) => setSpeed(Number(e.target.value))}
-                  className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1.5 text-xs font-mono text-slate-100"
+                  className="bg-[#0F1115] border border-[#262B36] rounded px-2 py-1.5 text-xs font-mono text-[#F3F4F6]"
                 >
                   <option value={1}>1x</option>
                   <option value={5}>5x</option>
@@ -521,18 +876,19 @@ export default function App() {
 
                 <span
                   data-testid="sim-clock"
-                  className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded text-xs font-mono tabular-nums text-sky-300"
+                  className="px-2.5 py-1 bg-[#0F1115] border border-[#262B36] rounded text-xs font-mono tabular-nums text-[#38BDF8]"
                 >
                   {formatSimClock(simTimeSec)} UTC
                 </span>
               </div>
 
-              {/* Disruptions & Cloud Save */}
+              {/* Disruptions & Save */}
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleInjectDelayWave}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-amber-700/60 bg-amber-950/30 hover:bg-amber-900/40 text-amber-200 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => void handleInjectDelayWave()}
+                  disabled={isComputing}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-[#B45309] bg-[#0F1115] hover:bg-[#1E232D] disabled:opacity-60 text-[#F59E0B] whitespace-nowrap shrink-0"
                 >
                   <AlertTriangle className="w-3.5 h-3.5" />
                   <span>Inject +20m Delay</span>
@@ -540,22 +896,23 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={handleToggleRunwayClosure}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                    scenario.closedRunwayId === '27R'
-                      ? 'border-rose-600 bg-rose-950/50 text-rose-200 hover:bg-rose-900/60'
-                      : 'border-slate-700 bg-slate-950 text-slate-200 hover:bg-slate-800'
+                  onClick={() => void handleToggleRunwayClosure()}
+                  disabled={isComputing}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                    scenario.closedRunwayId === targetClosureRunwayId
+                      ? 'border-[#DC2626] bg-[#2B1418] text-[#FCA5A5]'
+                      : 'border-[#262B36] bg-[#0F1115] text-[#D1D5DB] hover:bg-[#1E232D]'
                   }`}
                 >
-                  {scenario.closedRunwayId === '27R'
-                    ? 'Reopen RWY 27R'
-                    : 'Close RWY 27R'}
+                  {scenario.closedRunwayId === targetClosureRunwayId
+                    ? `Reopen RWY ${targetClosureRunwayId}`
+                    : `Close RWY ${targetClosureRunwayId}`}
                 </button>
 
                 <button
                   type="button"
-                  onClick={handleSaveRun}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-slate-950 hover:bg-slate-800 text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                  onClick={() => void handleSaveRun()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] whitespace-nowrap shrink-0"
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
                   <span>Save Run</span>
@@ -563,141 +920,234 @@ export default function App() {
               </div>
             </section>
 
+            {/* Optional IRL Split Inspection Banner */}
+            {irlCompareState && (
+              <div className="border border-[#38BDF8]/40 bg-[#161920] rounded px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="px-2 py-0.5 font-mono text-[10px] rounded bg-[#0F1115] border border-[#262B36] text-[#38BDF8]">
+                    IRL VS OPTIMIZER SPLIT
+                  </span>
+                  <span className="font-mono font-semibold text-[#F3F4F6]">
+                    {irlCompareState.diff.callsign}
+                  </span>
+                  <span className="text-[#F59E0B] font-mono">
+                    IRL: {irlCompareState.diff.irlDecision}
+                  </span>
+                  <span className="text-[#10B981] font-mono">
+                    OPT: {irlCompareState.diff.optimizerDecision}
+                  </span>
+                  <span className="text-[#9CA3AF]">
+                    ({irlCompareState.diff.rationale})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIrlCompareState(null)}
+                  className="inline-flex items-center gap-1 text-xs text-[#9CA3AF] hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" /> Exit Split View
+                </button>
+              </div>
+            )}
+
             {/* KPI Scorecard Strip */}
             <section
               aria-label="Key Performance Indicators"
               className="grid grid-cols-2 md:grid-cols-5 gap-3"
             >
-              <div className="border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3">
-                <div className="text-xs text-slate-400">Total Departure Delay</div>
-                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-0.5">
+              <div className="border border-[#262B36] bg-[#161920] rounded px-4 py-3">
+                <div className="text-xs text-[#9CA3AF]">Total Departure Delay</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-[#F3F4F6] mt-0.5">
                   {sim.kpis.totalDelayMin} min
                 </div>
                 <div
                   className={`text-xs font-mono tabular-nums mt-0.5 ${
                     delayDeltaVsB0 < 0
-                      ? 'text-emerald-400'
+                      ? 'text-[#10B981]'
                       : delayDeltaVsB0 > 0
-                      ? 'text-amber-400'
-                      : 'text-slate-400'
+                      ? 'text-[#F59E0B]'
+                      : 'text-[#9CA3AF]'
                   }`}
                 >
-                  {plannerMode === 'B0_NAIVE'
+                  {plannerMode === 'B0_NAIVE' && !irlCompareState
                     ? `Avg ${sim.kpis.avgDelayMin}m / flight`
-                    : `${delayDeltaVsB0 > 0 ? '+' : ''}${delayDeltaVsB0}m vs B0`}
+                    : `${delayDeltaVsB0 > 0 ? '+' : ''}${delayDeltaVsB0}m vs ${irlCompareState ? 'IRL' : 'B0'}`}
                 </div>
               </div>
 
-              <div className="border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3">
-                <div className="text-xs text-slate-400">Avg Taxi-Out Time</div>
-                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-0.5">
+              <div className="border border-[#262B36] bg-[#161920] rounded px-4 py-3">
+                <div className="text-xs text-[#9CA3AF]">Avg Taxi-Out Time</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-[#F3F4F6] mt-0.5">
                   {sim.kpis.avgTaxiOutMin} min
                 </div>
-                <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                  {plannerMode === 'B0_NAIVE'
+                <div className="text-xs font-mono tabular-nums text-[#9CA3AF] mt-0.5">
+                  {plannerMode === 'B0_NAIVE' && !irlCompareState
                     ? `Efficiency ${sim.kpis.taxiEfficiencyPct}%`
-                    : `${taxiDeltaVsB0 > 0 ? '+' : ''}${taxiDeltaVsB0}m vs B0`}
+                    : `${taxiDeltaVsB0 > 0 ? '+' : ''}${taxiDeltaVsB0}m vs ${irlCompareState ? 'IRL' : 'B0'}`}
                 </div>
               </div>
 
-              <div className="border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3">
-                <div className="text-xs text-slate-400">Runway Throughput</div>
-                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-0.5">
+              <div className="border border-[#262B36] bg-[#161920] rounded px-4 py-3">
+                <div className="text-xs text-[#9CA3AF]">Runway Throughput</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-[#F3F4F6] mt-0.5">
                   {sim.kpis.throughputPerHr} ops/hr
                 </div>
-                <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                  Peak queue {sim.kpis.maxRunwayQueue} acft · {sim.activeFlow === 'WEST_FLOW' ? 'West 27L/R' : 'East 09R/L'}
+                <div className="text-xs font-mono tabular-nums text-[#9CA3AF] mt-0.5">
+                  Peak queue {sim.kpis.maxRunwayQueue} acft · {activeAirport.runways.length} RWY
                 </div>
               </div>
 
-              <div className="border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3">
-                <div className="text-xs text-slate-400">Gate & Remote Usage</div>
-                <div className="text-lg font-semibold font-mono tabular-nums text-slate-100 mt-0.5">
+              <div className="border border-[#262B36] bg-[#161920] rounded px-4 py-3">
+                <div className="text-xs text-[#9CA3AF]">Gate & Remote Usage</div>
+                <div className="text-lg font-semibold font-mono tabular-nums text-[#F3F4F6] mt-0.5">
                   {sim.kpis.gateUtilizationPct}%
                 </div>
-                <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                <div className="text-xs font-mono tabular-nums text-[#9CA3AF] mt-0.5">
                   {sim.kpis.remoteStandCount} remote · {sim.kpis.towCount} tows
                 </div>
               </div>
 
-              <div className="col-span-2 md:col-span-1 border border-slate-800 bg-slate-900/70 rounded-md px-4 py-3">
-                <div className="text-xs text-slate-400">Plan Stability & Referee</div>
+              <div className="col-span-2 md:col-span-1 border border-[#262B36] bg-[#161920] rounded px-4 py-3">
+                <div className="text-xs text-[#9CA3AF]">Plan Stability & Referee</div>
                 <div
                   className={`text-lg font-semibold font-mono tabular-nums mt-0.5 ${
                     sim.kpis.validatorViolations === 0
-                      ? 'text-emerald-400'
-                      : 'text-rose-400'
+                      ? 'text-[#10B981]'
+                      : 'text-[#EF4444]'
                   }`}
                 >
                   {sim.kpis.validatorViolations} Violations
                 </div>
-                <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                <div className="text-xs font-mono tabular-nums text-[#9CA3AF] mt-0.5">
                   Churn {sim.kpis.planChurnCount} · {sim.kpis.computeTimeMs} ms
                 </div>
               </div>
             </section>
 
-            {/* Primary Airfield Viewport + Right Operational Sidebar */}
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+            {/* Primary Airfield Viewport + Inspector */}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
               <div className="xl:col-span-8 space-y-3">
-                <div className="border border-slate-800 bg-slate-900/70 rounded-md p-3 space-y-2.5">
+                <div className="border border-[#262B36] bg-[#161920] rounded p-3 space-y-2.5">
+                  {/* Map Toolbar with Schematic | Geographic Map toggle */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 text-xs text-slate-300">
-                      <span className="font-semibold text-slate-100">
-                        {DEMO_AIRPORT.name}
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                      <div
+                        role="group"
+                        aria-label="Map projection mode"
+                        className="inline-flex items-center p-0.5 bg-[#0F1115] border border-[#262B36] rounded"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setMapMode('schematic')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                            mapMode === 'schematic'
+                              ? 'bg-[#2563EB] text-white'
+                              : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                          }`}
+                        >
+                          Schematic
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMapMode('geo')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                            mapMode === 'geo'
+                              ? 'bg-[#2563EB] text-white'
+                              : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
+                          }`}
+                        >
+                          Geographic Map
+                        </button>
+                      </div>
+
+                      {mapMode === 'geo' && (
+                        <label className="inline-flex items-center gap-2 text-[11px] font-mono text-[#9CA3AF]">
+                          <span>Basemap</span>
+                          <input
+                            aria-label="Geographic basemap opacity"
+                            type="range"
+                            min={0.15}
+                            max={1}
+                            step={0.05}
+                            value={basemapOpacity}
+                            onChange={(e) => setBasemapOpacity(Number(e.target.value))}
+                            className="w-20 accent-[#38BDF8]"
+                          />
+                          <span>{Math.round(basemapOpacity * 100)}%</span>
+                        </label>
+                      )}
+
+                      <span className="hidden sm:inline font-medium text-[#D1D5DB]">
+                        {activeAirport.name}
                       </span>
-                      <span aria-hidden="true" className="text-slate-600">·</span>
-                      <span className="text-emerald-400">Nominal</span>
-                      <span aria-hidden="true" className="text-slate-600">·</span>
-                      <span className="text-amber-400">Delayed / Pushback</span>
-                      <span aria-hidden="true" className="text-slate-600">·</span>
-                      <span className="text-rose-400">Holding / Alert</span>
+                      {isComputing && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#38BDF8]">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Solving
+                        </span>
+                      )}
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs">
-                      <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
                         <input
                           type="checkbox"
                           checked={showRouteOverlay}
                           onChange={(e) => setShowRouteOverlay(e.target.checked)}
-                          className="accent-sky-500"
+                          className="accent-[#38BDF8]"
                         />
                         <span>SIPP Route</span>
                       </label>
-                      <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
                         <input
                           type="checkbox"
                           checked={showTrails}
                           onChange={(e) => setShowTrails(e.target.checked)}
-                          className="accent-sky-500"
+                          className="accent-[#38BDF8]"
                         />
                         <span>Trails</span>
                       </label>
-                      <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
                         <input
                           type="checkbox"
                           checked={showVehicles}
                           onChange={(e) => setShowVehicles(e.target.checked)}
-                          className="accent-sky-500"
+                          className="accent-[#38BDF8]"
                         />
                         <span>GSE Vehicles</span>
                       </label>
                     </div>
                   </div>
 
-                  <AirfieldCanvas
-                    sim={sim}
-                    simTimeSec={simTimeSec}
-                    selectedFlightId={selectedFlightId}
-                    onSelectFlight={setSelectedFlightId}
-                    showRouteOverlay={showRouteOverlay}
-                    showTrails={showTrails}
-                    showVehicles={showVehicles}
-                  />
+                  {mapMode === 'schematic' ? (
+                    <AirfieldCanvas
+                      airport={activeAirport}
+                      sim={sim}
+                      simTimeSec={simTimeSec}
+                      selectedFlightId={selectedFlightId}
+                      onSelectFlight={setSelectedFlightId}
+                      showRouteOverlay={showRouteOverlay}
+                      showTrails={showTrails}
+                      showVehicles={showVehicles}
+                      irlBaselineFlight={irlBaselineFlight}
+                    />
+                  ) : (
+                    <GeographicAirfieldMap
+                      airport={activeAirport}
+                      sim={sim}
+                      simTimeSec={simTimeSec}
+                      selectedFlightId={selectedFlightId}
+                      onSelectFlight={setSelectedFlightId}
+                      showRouteOverlay={showRouteOverlay}
+                      showTrails={showTrails}
+                      showVehicles={showVehicles}
+                      basemapOpacity={basemapOpacity}
+                      irlBaselineFlight={irlBaselineFlight}
+                    />
+                  )}
 
                   {/* Timeline Scrubber */}
                   <div className="flex items-center gap-3 pt-1">
-                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                    <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF]">
                       {formatSimShort(sim.startSec)}
                     </span>
                     <input
@@ -711,116 +1161,114 @@ export default function App() {
                         setIsPlaying(false);
                         setSimTimeSec(Number(e.target.value));
                       }}
-                      className="flex-1 accent-sky-500"
+                      className="flex-1 accent-[#38BDF8]"
                     />
-                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                    <span className="text-[11px] font-mono tabular-nums text-[#9CA3AF]">
                       {formatSimShort(sim.endSec)}
                     </span>
                   </div>
                 </div>
               </div>
 
-              {/* Right Operational Inspector & Queues */}
+              {/* Right Operational Inspector */}
               <div className="xl:col-span-4 space-y-4">
-                {/* Selected Flight A-CDM Card */}
-                <div className="border border-slate-800 bg-slate-900/70 rounded-md p-4 space-y-3">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                    <h3 className="text-sm font-semibold text-slate-100">
+                <div className="border border-[#262B36] bg-[#161920] rounded p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-[#262B36] pb-2">
+                    <h3 className="text-sm font-semibold text-[#F3F4F6]">
                       A-CDM Flight Inspector
                     </h3>
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400" />
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-[#9CA3AF]" />
                   </div>
 
                   {selectedFlight ? (
                     <div className="space-y-2.5 text-xs">
                       <div className="flex items-baseline justify-between">
-                        <span className="text-base font-semibold font-mono text-sky-300">
+                        <span className="text-base font-semibold font-mono text-[#38BDF8]">
                           {selectedFlight.callsign}
                         </span>
-                        <span className="text-slate-400 font-mono">
+                        <span className="text-[#9CA3AF] font-mono">
                           {selectedFlight.aircraftType} · Wake {selectedFlight.wakeCategory} · Stand {selectedFlight.standId}
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono tabular-nums pt-1 border-t border-slate-800/70">
+                      <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono tabular-nums pt-1 border-t border-[#262B36]">
                         <div className="flex justify-between">
-                          <span className="text-slate-400">AIBT</span>
-                          <span className="text-slate-100">{formatSimShort(selectedFlight.aibtSec)}</span>
+                          <span className="text-[#9CA3AF]">AIBT</span>
+                          <span className="text-[#F3F4F6]">{formatSimShort(selectedFlight.aibtSec)}</span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-slate-400">TOBT</span>
-                          <span className="text-slate-100">{formatSimShort(selectedFlight.tobtSec)}</span>
+                          <span className="text-[#9CA3AF]">TOBT</span>
+                          <span className="text-[#F3F4F6]">{formatSimShort(selectedFlight.tobtSec)}</span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-slate-400">TSAT</span>
-                          <span className="text-emerald-400">{formatSimShort(selectedFlight.tsatSec)}</span>
+                          <span className="text-[#9CA3AF]">TSAT</span>
+                          <span className="text-[#10B981]">{formatSimShort(selectedFlight.tsatSec)}</span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-slate-400">TTOT</span>
-                          <span className="text-sky-300">{formatSimShort(selectedFlight.ttotSec)}</span>
+                          <span className="text-[#9CA3AF]">TTOT</span>
+                          <span className="text-[#38BDF8]">{formatSimShort(selectedFlight.ttotSec)}</span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-slate-400">Taxi-Out</span>
-                          <span className="text-slate-100">
+                          <span className="text-[#9CA3AF]">Taxi-Out</span>
+                          <span className="text-[#F3F4F6]">
                             {Math.round(selectedFlight.actualTaxiOutSec)}s
                           </span>
                         </div>
                         <div className="flex justify-between">
-                          <span className="text-slate-400">SIPP Hold</span>
-                          <span className="text-amber-300">
+                          <span className="text-[#9CA3AF]">SIPP Hold</span>
+                          <span className="text-[#F59E0B]">
                             {Math.round(selectedFlight.holdWaitSec)}s
                           </span>
                         </div>
                       </div>
 
-                      <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-800/70">
+                      <div className="text-[11px] font-mono text-[#9CA3AF] pt-1 border-t border-[#262B36] break-all">
                         Route: {selectedFlight.outboundPathNodeIds.join(' → ')}
-                        {selectedFlight.frozen ? ' · Locked in Frozen Horizon' : ''}
+                        {selectedFlight.frozen ? ' · Frozen' : ''}
                       </div>
                     </div>
                   ) : (
-                    <p className="text-xs text-slate-400">
+                    <p className="text-xs text-[#9CA3AF]">
                       Click any aircraft on the map or block in the Gate Gantt to inspect A-CDM milestones and reserved SIPP routing.
                     </p>
                   )}
                 </div>
 
-                {/* Runway Departure Sequence Strip */}
-                <div className="border border-slate-800 bg-slate-900/70 rounded-md overflow-hidden">
-                  <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-slate-100">
+                <div className="border border-[#262B36] bg-[#161920] rounded overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-[#262B36] flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-[#F3F4F6]">
                       Runway Departure Queue
                     </h3>
-                    <span className="text-[11px] text-slate-400 font-mono">
+                    <span className="text-[11px] text-[#9CA3AF] font-mono">
                       Wake S(i,j)
                     </span>
                   </div>
-                  <div className="divide-y divide-slate-800/70 max-h-52 overflow-y-auto">
+                  <div className="divide-y divide-[#262B36] max-h-52 overflow-y-auto">
                     {upcomingDepartures.map((f) => (
                       <button
                         key={f.flightId}
                         type="button"
                         onClick={() => setSelectedFlightId(f.flightId)}
-                        className={`w-full px-4 py-2 flex items-center justify-between text-xs text-left hover:bg-slate-800/40 transition-colors ${
-                          f.flightId === selectedFlightId ? 'bg-slate-800/60' : ''
+                        className={`w-full px-4 py-2 flex items-center justify-between text-xs text-left hover:bg-[#1E232D] transition-colors ${
+                          f.flightId === selectedFlightId ? 'bg-[#1E232D]' : ''
                         }`}
                       >
                         <div className="flex items-center gap-2.5 font-mono">
-                          <span className="font-semibold text-slate-100">{f.callsign}</span>
-                          <span className="text-slate-400">{f.aircraftType}</span>
+                          <span className="font-semibold text-[#F3F4F6]">{f.callsign}</span>
+                          <span className="text-[#9CA3AF]">{f.aircraftType}</span>
                           <span
                             className={`text-[11px] font-semibold ${
                               f.wakeCategory === 'J'
-                                ? 'text-purple-400'
+                                ? 'text-[#8B5CF6]'
                                 : f.wakeCategory === 'H'
-                                ? 'text-amber-400'
-                                : 'text-sky-400'
+                                ? 'text-[#F59E0B]'
+                                : 'text-[#38BDF8]'
                             }`}
                           >
                             {f.wakeCategory}
                           </span>
                         </div>
-                        <div className="font-mono tabular-nums text-slate-300">
+                        <div className="font-mono tabular-nums text-[#D1D5DB]">
                           RWY {f.departureRunwayId} · {formatSimShort(f.ttotSec)}
                         </div>
                       </button>
@@ -828,36 +1276,35 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Operations Event Feed */}
-                <div className="border border-slate-800 bg-slate-900/70 rounded-md overflow-hidden">
-                  <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-slate-100">
+                <div className="border border-[#262B36] bg-[#161920] rounded overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-[#262B36] flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-[#F3F4F6]">
                       Operations & Replan Feed
                     </h3>
-                    <span className="text-[11px] font-mono text-slate-400">
+                    <span className="text-[11px] font-mono text-[#9CA3AF]">
                       {sim.events.length} events
                     </span>
                   </div>
-                  <div className="divide-y divide-slate-800/70 max-h-48 overflow-y-auto">
+                  <div className="divide-y divide-[#262B36] max-h-44 overflow-y-auto">
                     {sim.events.slice(0, 12).map((evt) => (
                       <div key={evt.id} className="px-4 py-2 text-xs">
                         <div className="flex items-center justify-between gap-2">
                           <span
                             className={`font-medium ${
                               evt.severity === 'ALERT'
-                                ? 'text-rose-400'
+                                ? 'text-[#EF4444]'
                                 : evt.severity === 'WARN'
-                                ? 'text-amber-400'
-                                : 'text-sky-300'
+                                ? 'text-[#F59E0B]'
+                                : 'text-[#38BDF8]'
                             }`}
                           >
                             {evt.title}
                           </span>
-                          <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                          <span className="font-mono tabular-nums text-[11px] text-[#6B7280]">
                             {formatSimShort(evt.timeSec)}
                           </span>
                         </div>
-                        <p className="text-[11px] text-slate-400 mt-0.5">{evt.detail}</p>
+                        <p className="text-[11px] text-[#9CA3AF] mt-0.5">{evt.detail}</p>
                       </div>
                     ))}
                   </div>
@@ -865,8 +1312,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* Gate Occupancy Gantt */}
             <GateGantt
+              airport={activeAirport}
               sim={sim}
               simTimeSec={simTimeSec}
               selectedFlightId={selectedFlightId}
@@ -875,8 +1322,25 @@ export default function App() {
           </>
         )}
 
+        {activeTab === 'builder' && (
+          <AirportBuilderView
+            initialAirport={activeAirport}
+            airportPresets={allAirports}
+            onSaveAndSimulate={(built) => void handleSaveBuiltAirport(built)}
+          />
+        )}
+
+        {activeTab === 'irl' && (
+          <IrlCompareView
+            airport={activeAirport}
+            onJumpToMap={handleJumpToIrlMap}
+          />
+        )}
+
         {activeTab === 'benchmarks' && (
           <BenchmarksView
+            airport={activeAirport}
+            scenarioPresets={scenarioPresets}
             isAuthenticated={Boolean(user && user.emailVerified)}
             onSaveBenchmark={handleSaveBenchmark}
             onRequireAuth={() => {
@@ -886,24 +1350,55 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'validator' && <ValidatorView sim={sim} />}
+        {activeTab === 'validator' && (
+          <ValidatorView
+            airport={activeAirport}
+            sim={sim}
+            wakeSeparationSec={wakeSeparationSec}
+          />
+        )}
 
         {activeTab === 'cloud' && (
           <CloudWorkspaceView
             user={user}
             authReady={authReady}
             loadingCloud={loadingCloud}
+            activeAirport={activeAirport}
+            scenarioPresets={scenarioPresets}
             scenarios={cloudScenarios}
             runs={cloudRuns}
             benchmarks={cloudBenchmarks}
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onCreateScenario={handleCreateCloudScenario}
-            onLoadScenario={handleLoadCloudScenario}
+            onLoadScenario={(rec) => void handleLoadCloudScenario(rec)}
             onDeleteItem={handleDeleteCloudItem}
           />
         )}
       </main>
+
+      <SavedScenariosDrawer
+        open={savedDrawerOpen}
+        onClose={() => setSavedDrawerOpen(false)}
+        activeAirport={activeAirport}
+        activeScenario={scenario}
+        onLoadScenario={(item) => void handleLoadSavedLibraryItem(item)}
+        onSaveScenarioCloudOptional={(item) => {
+          if (user && user.emailVerified) {
+            void saveScenarioToCloud(user, {
+              name: item.name.slice(0, 80),
+              description: item.description.slice(0, 280),
+              basePresetId: 'peak_bank',
+              seed: item.scenario.seed,
+              windDirectionDeg: item.scenario.windDirectionDeg,
+              flightCount: Math.max(4, Math.min(120, item.flightCount)),
+              delayRatePct: item.scenario.delayRatePct,
+              closedRunwayId: item.scenario.closedRunwayId.slice(0, 16),
+            }).then((rec) => setCloudScenarios((prev) => [rec, ...prev]));
+          }
+          showNotice(`Saved "${item.name}" to Saved Scenarios Library.`);
+        }}
+      />
     </div>
   );
 }

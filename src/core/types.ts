@@ -1,4 +1,4 @@
-export type IcaoCode = 'C' | 'E' | 'F';
+export type IcaoCode = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
 export type WakeCategory = 'M' | 'H' | 'J';
 
 export type PlannerMode = 'B0_NAIVE' | 'B1_HEURISTIC' | 'OPTIMIZER' | 'OPTIMIZER_ML';
@@ -49,8 +49,10 @@ export interface AirfieldNode {
   id: string;
   label: string;
   kind: NodeKind;
-  x: number; // Airfield meters X (0..2400)
-  y: number; // Airfield meters Y (0..1300)
+  x: number;
+  y: number;
+  lat?: number;
+  lon?: number;
   elevationFt: number;
 }
 
@@ -71,20 +73,24 @@ export interface StandSpec {
   nodeId: string;
   label: string;
   kind: 'CONTACT' | 'REMOTE';
-  terminal: 'T1' | 'T2' | 'REMOTE';
+  terminal: string;
   schengen: boolean;
   maxCode: IcaoCode;
-  neighborIds: string[]; // Adjacent stands capped to code C when wide-body parked
+  neighborIds: string[];
   preferredAirlines: string[];
   busTimeSec: number;
   towTimeSec: number;
 }
 
+export type RunwayUsage = 'BOTH' | 'ARRIVAL_ONLY' | 'DEPARTURE_ONLY';
+
 export interface RunwaySpec {
   id: string;
   name: string;
   lengthM: number;
+  widthM?: number;
   thresholdNodeId: string;
+  endNodeId?: string;
   holdingPointNodeId: string;
   exitNodeIds: string[];
   crossingNodeIds: string[];
@@ -92,13 +98,50 @@ export interface RunwaySpec {
   climboutNodeId: string;
   headingDeg: number;
   yMeters: number;
+  usage?: RunwayUsage;
+  polygonLatLon?: [number, number][];
+  polygonXy?: [number, number][];
+}
+
+export interface GeoAnchor {
+  centerLat: number;
+  centerLon: number;
+  scaleMetersPerUnit: number;
+  rotationDeg: number;
+}
+
+export interface TerminalBlockSpec {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  schengen?: boolean;
+  shape?: 'RECT' | 'CIRCLE' | 'HORSESHOE';
+  centerLat?: number;
+  centerLon?: number;
+  radiusM?: number;
+  polygonLatLon?: [number, number][];
+  polygonXy?: [number, number][];
+}
+
+export interface ApronPolygonSpec {
+  id: string;
+  label?: string;
+  points: [number, number][];
+  latLonPoints?: [number, number][];
 }
 
 export interface AirportDefinition {
   id: string;
   name: string;
   iata: string;
+  icao?: string;
   fieldElevationFt: number;
+  geoAnchor?: GeoAnchor;
+  terminals?: TerminalBlockSpec[];
+  aprons?: ApronPolygonSpec[];
   nodes: AirfieldNode[];
   edges: AirfieldEdge[];
   stands: StandSpec[];
@@ -115,28 +158,49 @@ export interface FlightSpec {
   scheduledArrivalSec: number;
   scheduledDepartureSec: number;
   inboundDelaySec: number;
+  originDest?: string;
+  irlAobtSec?: number;
+  irlAtotSec?: number;
+  irlGateId?: string;
+  irlRunwayId?: string;
+  irlTaxiPath?: string[];
 }
 
 export interface DisruptionEvent {
   id: string;
-  kind: 'DELAY_WAVE' | 'RUNWAY_CLOSURE';
+  kind: 'DELAY_WAVE' | 'RUNWAY_CLOSURE' | 'RATE_REDUCTION';
   triggerSec: number;
   durationSec: number;
   targetRunwayId?: string;
   delayAddedSec?: number;
   affectedRatio?: number;
+  rateMultiplier?: number;
   description: string;
+}
+
+export interface ScenarioPresetMeta {
+  id: string;
+  name: string;
+  description: string;
+  defaultSeed: number;
+  windDirectionDeg: number;
+  flightCount: number;
+  delayRatePct: number;
+  closedRunwayId: string;
 }
 
 export interface ScenarioConfig {
   id: string;
   name: string;
   description: string;
+  airportId?: string | null;
   seed: number;
   windDirectionDeg: number;
   flightCount: number;
   delayRatePct: number;
   closedRunwayId: string;
+  timeWindowLabel?: string;
+  disruptionTag?: string;
   flights: FlightSpec[];
   disruptions: DisruptionEvent[];
 }
@@ -168,6 +232,8 @@ export interface WaypointSample {
   nodeId: string;
   x: number;
   y: number;
+  lat: number;
+  lon: number;
   altitudeFt: number;
   speedKt: number;
   headingDeg: number;
@@ -189,13 +255,12 @@ export interface PlannedFlight {
   towBackSec: number | null;
   arrivalRunwayId: string;
   departureRunwayId: string;
-  // A-CDM timestamps (integer seconds)
-  sibtSec: number; // Scheduled In-Block
-  aibtSec: number; // Actual/Estimated In-Block
-  tobtSec: number; // Target Off-Block
-  tsatSec: number; // Target Start-Up Approval
-  aobtSec: number; // Actual Off-Block
-  ttotSec: number; // Target Take-Off
+  sibtSec: number;
+  aibtSec: number;
+  tobtSec: number;
+  tsatSec: number;
+  aobtSec: number;
+  ttotSec: number;
   unimpededTaxiInSec: number;
   actualTaxiInSec: number;
   unimpededTaxiOutSec: number;
@@ -222,6 +287,8 @@ export interface VehicleTrajectory {
     timeSec: number;
     x: number;
     y: number;
+    lat: number;
+    lon: number;
     headingDeg: number;
     active: boolean;
   }[];
@@ -283,6 +350,7 @@ export interface SimulationKPIs {
 export interface SimulationResult {
   scenarioId: string;
   scenarioName: string;
+  airportId: string;
   mode: PlannerMode;
   seed: number;
   startSec: number;
@@ -298,7 +366,7 @@ export interface SimulationResult {
     analyticMaeSec: number;
     mlMaeSec: number;
     trainingSamples: number;
-  };
+  } | null;
 }
 
 export interface LiveAircraftState {
@@ -312,6 +380,8 @@ export interface LiveAircraftState {
   departureRunwayId: string;
   x: number;
   y: number;
+  lat: number;
+  lon: number;
   headingDeg: number;
   speedKt: number;
   altitudeFt: number;
@@ -320,7 +390,7 @@ export interface LiveAircraftState {
   tobtSec: number;
   tsatSec: number;
   ttotSec: number;
-  trail: { x: number; y: number }[];
+  trail: { x: number; y: number; lat: number; lon: number }[];
   outboundPathNodeIds: string[];
 }
 
@@ -330,8 +400,19 @@ export interface LiveVehicleState {
   label: string;
   x: number;
   y: number;
+  lat: number;
+  lon: number;
   headingDeg: number;
   active: boolean;
+}
+
+export interface LiveWorldSnapshot {
+  aircraft: LiveAircraftState[];
+  vehicles: LiveVehicleState[];
+  standStatus: Map<
+    string,
+    { status: 'FREE' | 'OCCUPIED' | 'BUFFER' | 'REMOTE'; flight?: PlannedFlight }
+  >;
 }
 
 export interface BenchmarkModeStats {
@@ -359,4 +440,68 @@ export interface BenchmarkSuiteResult {
     improvementPct: number;
     trainingSamples: number;
   };
+}
+
+export type DecisionDiffKind =
+  | 'GATE_REASSIGNMENT'
+  | 'RUNWAY_SWAP'
+  | 'DEPARTURE_REORDER'
+  | 'REMOTE_TOW';
+
+export interface IrlDecisionDiff {
+  id: string;
+  flightId: string;
+  callsign: string;
+  aircraftType: string;
+  kind: DecisionDiffKind;
+  timeSec: number;
+  irlDecision: string;
+  optimizerDecision: string;
+  delaySavedMin: number;
+  taxiSavedMin: number;
+  rationale: string;
+}
+
+export interface IrlComparisonResult {
+  airportId: string;
+  irlSim: SimulationResult;
+  optSim: SimulationResult;
+  deltas: {
+    totalDelaySavedMin: number;
+    avgTaxiOutSavedMin: number;
+    throughputGainPerHr: number;
+    peakQueueReduction: number;
+    gateChangeChurnCount: number;
+  };
+  diffs: IrlDecisionDiff[];
+}
+
+export interface SavedScenarioLibraryItem {
+  id: string;
+  name: string;
+  airportId: string;
+  airportIcao: string;
+  timeWindowLabel: string;
+  flightCount: number;
+  durationLabel: string;
+  disruptionTag: string;
+  wakeMix: { M: number; H: number; J: number };
+  description: string;
+  isPreloaded: boolean;
+  createdAtMs: number;
+  scenario: ScenarioConfig;
+}
+
+export interface GoldenScenarioResult {
+  id: string;
+  title: string;
+  description: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface GraphValidationResult {
+  valid: boolean;
+  errors: string[];
+  orphanNodeIds: string[];
 }

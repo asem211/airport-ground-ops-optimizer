@@ -399,15 +399,3 @@ export async function deleteCloudDocument(
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
-
-export function scenarioConfigFromCloud(rec: CloudScenarioRecord, buildFn: (presetId: string, overrides: Partial<ScenarioConfig>) => ScenarioConfig): ScenarioConfig {
-  return buildFn(rec.basePresetId, {
-    name: rec.name,
-    description: rec.description,
-    seed: rec.seed,
-    windDirectionDeg: rec.windDirectionDeg,
-    flightCount: rec.flightCount,
-    delayRatePct: rec.delayRatePct,
-    closedRunwayId: rec.closedRunwayId,
-  });
-}
