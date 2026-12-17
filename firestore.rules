@@ -1,0 +1,234 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'Asem11082006@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && isStringBounded(data.displayName, 1, 100)
+        && isStringBounded(data.email, 3, 254)
+        && data.role == 'operator'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScenario(data, scenarioId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'basePresetId',
+          'seed', 'windDirectionDeg', 'flightCount', 'delayRatePct',
+          'closedRunwayId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'basePresetId',
+          'seed', 'windDirectionDeg', 'flightCount', 'delayRatePct',
+          'closedRunwayId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == scenarioId
+        && isValidId(data.ownerId)
+        && isStringBounded(data.name, 2, 80)
+        && isStringBounded(data.description, 0, 280)
+        && isValidId(data.basePresetId)
+        && data.basePresetId.size() <= 64
+        && data.seed is int && data.seed >= 1 && data.seed <= 999999
+        && data.windDirectionDeg is int && data.windDirectionDeg >= 0 && data.windDirectionDeg <= 360
+        && data.flightCount is int && data.flightCount >= 4 && data.flightCount <= 120
+        && (data.delayRatePct is int || data.delayRatePct is float)
+        && data.delayRatePct >= 0 && data.delayRatePct <= 100
+        && isStringBounded(data.closedRunwayId, 0, 16)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSimulationRun(data, runId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'scenarioName', 'mode', 'seed',
+          'totalDelayMin', 'avgTaxiOutMin', 'throughputPerHr',
+          'gateUtilizationPct', 'planChurnCount', 'validatorViolations',
+          'computeTimeMs', 'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'scenarioName', 'mode', 'seed',
+          'totalDelayMin', 'avgTaxiOutMin', 'throughputPerHr',
+          'gateUtilizationPct', 'planChurnCount', 'validatorViolations',
+          'computeTimeMs', 'status', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == runId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isStringBounded(data.scenarioName, 2, 80)
+        && data.mode in ['B0_NAIVE', 'B1_HEURISTIC', 'OPTIMIZER', 'OPTIMIZER_ML']
+        && data.seed is int && data.seed >= 1 && data.seed <= 999999
+        && (data.totalDelayMin is int || data.totalDelayMin is float) && data.totalDelayMin >= 0 && data.totalDelayMin <= 100000
+        && (data.avgTaxiOutMin is int || data.avgTaxiOutMin is float) && data.avgTaxiOutMin >= 0 && data.avgTaxiOutMin <= 300
+        && (data.throughputPerHr is int || data.throughputPerHr is float) && data.throughputPerHr >= 0 && data.throughputPerHr <= 300
+        && (data.gateUtilizationPct is int || data.gateUtilizationPct is float) && data.gateUtilizationPct >= 0 && data.gateUtilizationPct <= 100
+        && data.planChurnCount is int && data.planChurnCount >= 0 && data.planChurnCount <= 500
+        && data.validatorViolations is int && data.validatorViolations >= 0 && data.validatorViolations <= 500
+        && (data.computeTimeMs is int || data.computeTimeMs is float) && data.computeTimeMs >= 0 && data.computeTimeMs <= 600000
+        && data.status == 'completed'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBenchmarkSuite(data, suiteId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'scenarioName', 'seedCount',
+          'b0MeanDelayMin', 'b1MeanDelayMin', 'optMeanDelayMin',
+          'optMlMeanDelayMin', 'mlTaxiMaeSec', 'analyticTaxiMaeSec',
+          'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'scenarioName', 'seedCount',
+          'b0MeanDelayMin', 'b1MeanDelayMin', 'optMeanDelayMin',
+          'optMlMeanDelayMin', 'mlTaxiMaeSec', 'analyticTaxiMaeSec',
+          'status', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && data.id == suiteId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isStringBounded(data.scenarioName, 2, 80)
+        && data.seedCount is int && data.seedCount >= 1 && data.seedCount <= 200
+        && (data.b0MeanDelayMin is int || data.b0MeanDelayMin is float) && data.b0MeanDelayMin >= 0 && data.b0MeanDelayMin <= 100000
+        && (data.b1MeanDelayMin is int || data.b1MeanDelayMin is float) && data.b1MeanDelayMin >= 0 && data.b1MeanDelayMin <= 100000
+        && (data.optMeanDelayMin is int || data.optMeanDelayMin is float) && data.optMeanDelayMin >= 0 && data.optMeanDelayMin <= 100000
+        && (data.optMlMeanDelayMin is int || data.optMlMeanDelayMin is float) && data.optMlMeanDelayMin >= 0 && data.optMlMeanDelayMin <= 100000
+        && (data.mlTaxiMaeSec is int || data.mlTaxiMaeSec is float) && data.mlTaxiMaeSec >= 0 && data.mlTaxiMaeSec <= 3600
+        && (data.analyticTaxiMaeSec is int || data.analyticTaxiMaeSec is float) && data.analyticTaxiMaeSec >= 0 && data.analyticTaxiMaeSec <= 3600
+        && data.status == 'completed'
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Admins lookup collection (read-only for clients)
+    match /admins/{adminId} {
+      allow get: if isOwner(adminId) || isAdmin();
+      allow list, create, update, delete: if false;
+    }
+
+    // 5. Private User Profile (PII Isolation)
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 6. Custom Scenarios
+    match /scenarios/{scenarioId} {
+      allow get: if isValidId(scenarioId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+      allow list: if (isVerified() && existing().ownerId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(scenarioId)
+        && isVerified()
+        && isValidScenario(incoming(), scenarioId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(scenarioId)
+        && isVerified()
+        && isValidScenario(incoming(), scenarioId)
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'seed', 'windDirectionDeg',
+          'flightCount', 'delayRatePct', 'closedRunwayId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(scenarioId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+    }
+
+    // 7. Simulation Runs (Terminal state 'completed' locked against mutation)
+    match /simulationRuns/{runId} {
+      allow get: if isValidId(runId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+      allow list: if (isVerified() && existing().ownerId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(runId)
+        && isVerified()
+        && isValidSimulationRun(incoming(), runId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(runId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+    }
+
+    // 8. Benchmark Suites (Terminal state 'completed' locked against mutation)
+    match /benchmarkSuites/{suiteId} {
+      allow get: if isValidId(suiteId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+      allow list: if (isVerified() && existing().ownerId == request.auth.uid) || isAdmin();
+      allow create: if isValidId(suiteId)
+        && isVerified()
+        && isValidBenchmarkSuite(incoming(), suiteId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(suiteId) && (
+        (isVerified() && existing().ownerId == request.auth.uid) || isAdmin()
+      );
+    }
+  }
+}

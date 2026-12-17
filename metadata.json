@@ -1,0 +1,6 @@
+{
+  "name": "AeroTurn Ground Ops Optimizer",
+  "description": "Production airport ground operations optimizer with CP-SAT stand allocation, SIPP taxiway routing, wake-vortex runway sequencing, rolling-horizon replanning, and cloud scenario persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

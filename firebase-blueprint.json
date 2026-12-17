@@ -1,0 +1,276 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated operator profile stored under /users/{userId}/private/profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["operator"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "SavedScenario": {
+      "title": "SavedScenario",
+      "description": "User-owned airport ground operations scenario with bounded flight schedule and disruptions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 280
+        },
+        "basePresetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "windDirectionDeg": {
+          "type": "integer"
+        },
+        "flightCount": {
+          "type": "integer"
+        },
+        "delayRatePct": {
+          "type": "number"
+        },
+        "closedRunwayId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "description",
+        "basePresetId",
+        "seed",
+        "windDirectionDeg",
+        "flightCount",
+        "delayRatePct",
+        "closedRunwayId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SimulationRun": {
+      "title": "SimulationRun",
+      "description": "Persisted optimization and simulation execution KPI snapshot.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scenarioName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["B0_NAIVE", "B1_HEURISTIC", "OPTIMIZER", "OPTIMIZER_ML"]
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "totalDelayMin": {
+          "type": "number"
+        },
+        "avgTaxiOutMin": {
+          "type": "number"
+        },
+        "throughputPerHr": {
+          "type": "number"
+        },
+        "gateUtilizationPct": {
+          "type": "number"
+        },
+        "planChurnCount": {
+          "type": "integer"
+        },
+        "validatorViolations": {
+          "type": "integer"
+        },
+        "computeTimeMs": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "scenarioName",
+        "mode",
+        "seed",
+        "totalDelayMin",
+        "avgTaxiOutMin",
+        "throughputPerHr",
+        "gateUtilizationPct",
+        "planChurnCount",
+        "validatorViolations",
+        "computeTimeMs",
+        "status",
+        "createdAt"
+      ]
+    },
+    "BenchmarkSuite": {
+      "title": "BenchmarkSuite",
+      "description": "Persisted 30-seed Monte Carlo evaluation summary comparing baselines and optimizers.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "scenarioName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "seedCount": {
+          "type": "integer"
+        },
+        "b0MeanDelayMin": {
+          "type": "number"
+        },
+        "b1MeanDelayMin": {
+          "type": "number"
+        },
+        "optMeanDelayMin": {
+          "type": "number"
+        },
+        "optMlMeanDelayMin": {
+          "type": "number"
+        },
+        "mlTaxiMaeSec": {
+          "type": "number"
+        },
+        "analyticTaxiMaeSec": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "scenarioName",
+        "seedCount",
+        "b0MeanDelayMin",
+        "b1MeanDelayMin",
+        "optMeanDelayMin",
+        "optMlMeanDelayMin",
+        "mlTaxiMaeSec",
+        "analyticTaxiMaeSec",
+        "status",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private operator profile isolated per user."
+    },
+    "/scenarios/{scenarioId}": {
+      "schema": { "$ref": "#/entities/SavedScenario" },
+      "description": "Custom saved scenarios owned by authenticated operators."
+    },
+    "/simulationRuns/{runId}": {
+      "schema": { "$ref": "#/entities/SimulationRun" },
+      "description": "Immutable completed simulation run records owned by authenticated operators."
+    },
+    "/benchmarkSuites/{suiteId}": {
+      "schema": { "$ref": "#/entities/BenchmarkSuite" },
+      "description": "Immutable 30-seed benchmark evaluation suites owned by authenticated operators."
+    }
+  }
+}
