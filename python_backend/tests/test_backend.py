@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import threading
 import unittest
-import urllib.request
-from http.server import ThreadingHTTPServer
+from fastapi.testclient import TestClient
 
 from python_backend.airports import (
     AIRPORT_PRESETS,
@@ -14,7 +12,7 @@ from python_backend.airports import (
     LFPG_AIRPORT,
     validate_airport_graph,
 )
-from python_backend.app import AeroTurnRequestHandler
+from python_backend.app import app
 from python_backend.benchmark import run_multi_seed_benchmark
 from python_backend.golden_scenarios import run_golden_suite
 from python_backend.irl_compare import generate_sample_irl_sequence, run_irl_comparison
@@ -109,26 +107,18 @@ class AeroTurnPythonBackendTests(unittest.TestCase):
             self.assertEqual(m["totalViolations"], 0)
 
     def test_http_server_endpoints(self) -> None:
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), AeroTurnRequestHandler)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as r:
-                health = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(health["ok"])
-                self.assertEqual(health["backend"], "python")
+        with TestClient(app) as client:
+            health = client.get("/api/health")
+            self.assertEqual(health.status_code, 200)
+            health_data = health.json()
+            self.assertTrue(health_data["ok"])
+            self.assertEqual(health_data["backend"], "python")
 
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/simulate",
-                data=json.dumps({"airportId": "kjfk", "presetId": "peak_bank", "mode": "OPTIMIZER"}).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json"},
+            sim = client.post(
+                "/api/simulate",
+                json={"airportId": "kjfk", "presetId": "peak_bank", "mode": "OPTIMIZER"},
             )
-            with urllib.request.urlopen(req, timeout=10) as r:
-                sim_resp = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(sim_resp["simulation"]["validation"]["valid"])
-                self.assertIn("aircraft", sim_resp["snapshot"])
-        finally:
-            srv.shutdown()
-            srv.server_close()
+            self.assertEqual(sim.status_code, 200)
+            sim_resp = sim.json()
+            self.assertTrue(sim_resp["simulation"]["validation"]["valid"])
+            self.assertIn("aircraft", sim_resp["snapshot"])

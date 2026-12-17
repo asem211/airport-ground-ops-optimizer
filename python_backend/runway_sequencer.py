@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from .models import WAKE_SEPARATION_SEC
+
+LOGGER = logging.getLogger("aeroturn.runway_sequencer")
+
+try:
+    from ortools.sat.python import cp_model
+except ImportError:
+    cp_model = None
 
 
 def _solve_exact_window(
@@ -48,6 +56,104 @@ def _solve_exact_window(
     return best_seq
 
 
+def _solve_runway_cpsat(
+    runway_id: str,
+    items: List[Dict[str, Any]],
+) -> Optional[List[Dict[str, Any]]]:
+    if cp_model is None:
+        LOGGER.info("runway solver path=fallback runway=%s reason=ortools-unavailable", runway_id)
+        return None
+    if not items:
+        return []
+
+    model = cp_model.CpModel()
+    n = len(items)
+    ranks = [
+        model.NewIntVar(0, max(0, n - 1), f"rank_{runway_id}_{i}")
+        for i in range(n)
+    ]
+    model.AddAllDifferent(ranks)
+
+    max_horizon = max(
+        86400,
+        max(int(item["earliestTakeoffSec"]) for item in items) + 3600,
+    )
+    ttot = [
+        model.NewIntVar(
+            int(item["earliestTakeoffSec"]),
+            max_horizon,
+            f"ttot_{runway_id}_{i}",
+        )
+        for i, item in enumerate(items)
+    ]
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            i_before_j = model.NewBoolVar(f"before_{runway_id}_{i}_{j}")
+            model.Add(ranks[i] <= ranks[j] - 1).OnlyEnforceIf(i_before_j)
+            model.Add(ranks[j] <= ranks[i] - 1).OnlyEnforceIf(i_before_j.Not())
+            sep_i_j = WAKE_SEPARATION_SEC[
+                items[i]["wakeCategory"]
+            ][items[j]["wakeCategory"]]
+            sep_j_i = WAKE_SEPARATION_SEC[
+                items[j]["wakeCategory"]
+            ][items[i]["wakeCategory"]]
+            model.Add(ttot[j] >= ttot[i] + sep_i_j).OnlyEnforceIf(i_before_j)
+            model.Add(ttot[i] >= ttot[j] + sep_j_i).OnlyEnforceIf(i_before_j.Not())
+
+    objective_terms: List[Any] = []
+    for i, item in enumerate(items):
+        scheduled = int(item["scheduledTakeoffSec"])
+        delay = model.NewIntVar(0, max_horizon, f"delay_{runway_id}_{i}")
+        model.AddMaxEquality(delay, [ttot[i] - scheduled, 0])
+        objective_terms.append(delay)
+
+    model.Minimize(sum(objective_terms))
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = 3.0
+    solver.parameters.random_seed = 777
+    solver.parameters.num_search_workers = 1
+    status = solver.Solve(model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        LOGGER.info(
+            "runway solver path=fallback runway=%s reason=cpsat-status status=%s",
+            runway_id,
+            solver.StatusName(status),
+        )
+        return None
+
+    sequenced = sorted(
+        [
+            {
+                "item": item,
+                "rank": solver.Value(ranks[i]),
+                "ttot": solver.Value(ttot[i]),
+            }
+            for i, item in enumerate(items)
+        ],
+        key=lambda entry: entry["rank"],
+    )
+    results: List[Dict[str, Any]] = []
+    for entry in sequenced:
+        item = entry["item"]
+        ttot_sec = int(entry["ttot"])
+        results.append(
+            {
+                "flightId": item["flightId"],
+                "runwayId": runway_id,
+                "ttotSec": ttot_sec,
+                "delaySec": max(0, ttot_sec - int(item["scheduledTakeoffSec"])),
+            }
+        )
+    LOGGER.info(
+        "runway solver path=cpsat runway=%s status=%s flights=%s",
+        runway_id,
+        solver.StatusName(status),
+        len(items),
+    )
+    return results
+
+
 def sequence_departures(
     candidates: List[Dict[str, Any]],
     mode: str,
@@ -66,6 +172,12 @@ def sequence_departures(
 
     for rwy_id, items in by_runway.items():
         fifo = sorted(items, key=lambda x: x["earliestTakeoffSec"])
+
+        if mode in ("OPTIMIZER", "OPTIMIZER_ML"):
+            cpsat_results = _solve_runway_cpsat(rwy_id, fifo)
+            if cpsat_results is not None:
+                results.extend(cpsat_results)
+                continue
 
         if mode == "B0_NAIVE":
             last_ttot = -9999

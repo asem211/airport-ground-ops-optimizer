@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
-import json
+import logging
 import os
-import traceback
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .ai_builder import handle_ai_builder_request, is_ai_configured
 from .airports import (
@@ -38,6 +39,16 @@ from .validator import validate_plan
 
 MAX_BODY_BYTES = 14 * 1024 * 1024
 ALLOWED_MODES = {"B0_NAIVE", "B1_HEURISTIC", "OPTIMIZER", "OPTIMIZER_ML"}
+LOGGER = logging.getLogger("aeroturn.backend")
+
+app = FastAPI(title="AeroTurn Ground Ops Optimizer", version="2.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _resolve_airport(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -145,115 +156,101 @@ def _dispatch_post(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
     raise KeyError(path)
 
 
-class AeroTurnRequestHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"error": "Invalid request payload.", "detail": exc.errors()})
 
-    def log_message(self, format: str, *args: Any) -> None:
-        # Keep container logs concise
-        pass
 
-    def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
+@app.exception_handler(ValueError)
+async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"error": str(exc)})
 
-    def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
-            raise ValueError("Request payload exceeds maximum limit.")
-        if length == 0:
-            return {}
-        raw = self.rfile.read(length).decode("utf-8")
-        if not raw.strip():
-            return {}
-        parsed = json.loads(raw)
+
+@app.exception_handler(RuntimeError)
+async def runtime_error_handler(_: Request, exc: RuntimeError) -> JSONResponse:
+    status = 503 if "GEMINI_API_KEY" in str(exc) else 502
+    return JSONResponse(status_code=status, content={"error": str(exc)})
+
+
+@app.exception_handler(KeyError)
+async def unknown_post_handler(_: Request, exc: KeyError) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error": f"Unknown POST endpoint: {str(exc.args[0])}"})
+
+
+@app.exception_handler(Exception)
+async def internal_error_handler(_: Request, exc: Exception) -> JSONResponse:
+    LOGGER.exception("Unhandled backend error")
+    return JSONResponse(status_code=500, content={"error": "Internal simulation backend error."})
+
+
+@app.get("/api/health")
+async def health() -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "backend": "python",
+        "aiConfigured": is_ai_configured(),
+        "aircraftCount": len(AIRCRAFT_SPECS),
+        "airportCount": len(AIRPORT_PRESETS),
+    }
+
+
+@app.get("/api/airports")
+async def airports() -> Dict[str, Any]:
+    return {
+        "airports": AIRPORT_PRESETS,
+        "aircraftSpecs": AIRCRAFT_SPECS,
+        "wakeSeparationSec": WAKE_SEPARATION_SEC,
+    }
+
+
+@app.get("/api/scenarios/presets")
+async def scenario_presets() -> Dict[str, Any]:
+    return {"presets": SCENARIO_PRESETS}
+
+
+@app.get("/api/scenarios/library")
+async def scenario_library() -> Dict[str, Any]:
+    return {"items": PRELOADED_SAVED_SCENARIOS}
+
+
+@app.get("/api/golden")
+async def golden() -> Dict[str, Any]:
+    return {"results": run_golden_suite()}
+
+
+@app.post("/api/{path:path}")
+async def post_dispatch(path: str, request: Request) -> Dict[str, Any]:
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        raise ValueError("Request payload exceeds maximum limit.")
+    body: Dict[str, Any] = {}
+    if raw:
+        try:
+            import json
+
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise ValueError("Invalid JSON body.") from exc
         if not isinstance(parsed, dict):
             raise ValueError("JSON body must be an object.")
-        return parsed
+        body = parsed
+    return _dispatch_post(f"/api/{path}", body)
 
-    def do_GET(self) -> None:
-        parsed_url = urlparse(self.path)
-        path = parsed_url.path
-        try:
-            if path == "/api/health":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "backend": "python",
-                        "aiConfigured": is_ai_configured(),
-                        "aircraftCount": len(AIRCRAFT_SPECS),
-                        "airportCount": len(AIRPORT_PRESETS),
-                    },
-                )
-                return
 
-            if path == "/api/airports":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "airports": AIRPORT_PRESETS,
-                        "aircraftSpecs": AIRCRAFT_SPECS,
-                        "wakeSeparationSec": WAKE_SEPARATION_SEC,
-                    },
-                )
-                return
-
-            if path == "/api/scenarios/presets":
-                self._send_json(HTTPStatus.OK, {"presets": SCENARIO_PRESETS})
-                return
-
-            if path == "/api/scenarios/library":
-                self._send_json(HTTPStatus.OK, {"items": PRELOADED_SAVED_SCENARIOS})
-                return
-
-            if path == "/api/golden":
-                self._send_json(HTTPStatus.OK, {"results": run_golden_suite()})
-                return
-
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown GET endpoint: {path}"})
-        except Exception:
-            traceback.print_exc()
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal simulation backend error."})
-
-    def do_POST(self) -> None:
-        parsed_url = urlparse(self.path)
-        path = parsed_url.path
-        try:
-            body = self._read_json_body()
-            res = _dispatch_post(path, body)
-            self._send_json(HTTPStatus.OK, res)
-        except KeyError:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST endpoint: {path}"})
-        except (ValueError, json.JSONDecodeError) as err:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(err)})
-        except RuntimeError as err:
-            msg = str(err)
-            status = HTTPStatus.SERVICE_UNAVAILABLE if "GEMINI_API_KEY" in msg else HTTPStatus.BAD_GATEWAY
-            self._send_json(status, {"error": msg})
-        except Exception as exc:
-            traceback.print_exc()
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal simulation backend error."})
+@app.get("/{path:path}")
+async def unknown_get(path: str) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error": f"Unknown GET endpoint: /{path}"})
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AeroTurn Python Simulation & Optimization Backend")
+    parser = argparse.ArgumentParser(description="AeroTurn FastAPI Simulation & Optimization Backend")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PYTHON_BACKEND_PORT", "8001")))
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer((args.host, args.port), AeroTurnRequestHandler)
-    print(f"AeroTurn Python backend listening on http://{args.host}:{args.port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    import uvicorn
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":
