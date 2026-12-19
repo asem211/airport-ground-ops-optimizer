@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
-import { readWorldArtifactsAtTime } from '../core/artifactReader';
+import { readWorldArtifactsAtTime, sampleWeatherAtTime } from '../core/artifactReader';
 import type {
   AirportDefinition,
   LiveAircraftState,
@@ -18,6 +18,9 @@ interface AirfieldCanvasProps {
   showRouteOverlay: boolean;
   showTrails: boolean;
   showVehicles: boolean;
+  showWeatherRadar?: boolean;
+  showWindVectors?: boolean;
+  radarOpacity?: number;
   irlBaselineFlight?: PlannedFlight | null;
 }
 
@@ -128,6 +131,9 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
   showRouteOverlay,
   showTrails,
   showVehicles,
+  showWeatherRadar = true,
+  showWindVectors = true,
+  radarOpacity = 0.55,
   irlBaselineFlight,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -203,6 +209,10 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
   }, [applyZoomFactor]);
 
   const snapshot = useMemo(() => readWorldArtifactsAtTime(sim, simTimeSec), [sim, simTimeSec]);
+  const weather = useMemo(
+    () => sampleWeatherAtTime(sim.weather, simTimeSec),
+    [sim.weather, simTimeSec],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -523,6 +533,137 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
       ctx.fillText(stand.id, px, py + 3);
     }
 
+    // Weather Radar Precipitation Overlay (authentic ATC dBZ reflectivity bands)
+    if (showWeatherRadar && weather && weather.cells.length > 0) {
+      ctx.save();
+      for (const cell of weather.cells) {
+        const cx = toScreenX(cell.x);
+        const cy = toScreenY(cell.y);
+        const rx = Math.max(16, cell.rx * sx * zoom);
+        const ry = Math.max(12, cell.ry * sy * zoom);
+        if (cx + rx < -40 || cx - rx > w + 40 || cy + ry < -40 || cy - ry > h + 40) continue;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate((cell.rotationDeg * Math.PI) / 180);
+        ctx.scale(1, ry / rx);
+
+        const grad = ctx.createRadialGradient(0, 0, rx * 0.06, 0, 0, rx);
+        const op = Math.max(0.15, Math.min(0.95, radarOpacity));
+        if (cell.dbz >= 50) {
+          // Severe convective core: Red -> Amber -> Green -> Blue-Cyan
+          grad.addColorStop(0, `rgba(220, 38, 38, ${(0.58 * op).toFixed(3)})`);
+          grad.addColorStop(0.28, `rgba(217, 119, 6, ${(0.48 * op).toFixed(3)})`);
+          grad.addColorStop(0.6, `rgba(16, 185, 129, ${(0.34 * op).toFixed(3)})`);
+          grad.addColorStop(0.84, `rgba(37, 99, 235, ${(0.22 * op).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(37, 99, 235, 0)');
+        } else if (cell.dbz >= 38) {
+          // Heavy shower: Amber -> Green -> Blue-Cyan
+          grad.addColorStop(0, `rgba(217, 119, 6, ${(0.50 * op).toFixed(3)})`);
+          grad.addColorStop(0.4, `rgba(16, 185, 129, ${(0.36 * op).toFixed(3)})`);
+          grad.addColorStop(0.75, `rgba(37, 99, 235, ${(0.22 * op).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(37, 99, 235, 0)');
+        } else if (cell.dbz >= 26) {
+          // Moderate rain: Emerald -> Blue-Cyan
+          grad.addColorStop(0, `rgba(16, 185, 129, ${(0.42 * op).toFixed(3)})`);
+          grad.addColorStop(0.58, `rgba(56, 189, 248, ${(0.24 * op).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(37, 99, 235, 0)');
+        } else {
+          // Light mist/precipitation: muted blue
+          grad.addColorStop(0, `rgba(56, 189, 248, ${(0.28 * op).toFixed(3)})`);
+          grad.addColorStop(0.68, `rgba(29, 78, 216, ${(0.16 * op).toFixed(3)})`);
+          grad.addColorStop(1, 'rgba(29, 78, 216, 0)');
+        }
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, rx, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle radar reflectivity contour ring
+        ctx.strokeStyle =
+          cell.dbz >= 50
+            ? `rgba(248, 113, 113, ${(0.42 * op).toFixed(3)})`
+            : cell.dbz >= 38
+            ? `rgba(251, 191, 36, ${(0.34 * op).toFixed(3)})`
+            : `rgba(52, 211, 153, ${(0.24 * op).toFixed(3)})`;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(0, 0, rx * 0.56, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        // Compact dBZ core marker
+        if (cell.dbz >= 26) {
+          ctx.fillStyle = `rgba(243, 244, 246, ${Math.min(0.85, op + 0.2).toFixed(2)})`;
+          ctx.font = `600 9px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          ctx.fillText(`${Math.round(cell.dbz)} dBZ`, cx, cy + 3);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Dynamic Wind Vector Arrows across airfield grid
+    if (showWindVectors && weather && weather.windVectors.length > 0) {
+      ctx.save();
+      const arrowScale = Math.max(0.85, Math.min(1.45, Math.sqrt(zoom)));
+      for (const vec of weather.windVectors) {
+        const vx = toScreenX(vec.x);
+        const vy = toScreenY(vec.y);
+        if (vx < -24 || vx > w + 24 || vy < -24 || vy > h + 24) continue;
+
+        const len = Math.max(12, Math.min(34, vec.speedKt * 0.92 * arrowScale));
+        // Convert compass bearing (0 = North/up, 90 = East/right) to canvas rotation radians
+        const rad = ((vec.toDeg - 90) * Math.PI) / 180;
+        const vecColor =
+          vec.speedKt >= 25
+            ? 'rgba(248, 113, 113, 0.78)'
+            : vec.speedKt >= 16
+            ? 'rgba(245, 158, 11, 0.72)'
+            : 'rgba(125, 211, 252, 0.60)';
+
+        ctx.save();
+        ctx.translate(vx, vy);
+        ctx.rotate(rad);
+
+        ctx.strokeStyle = vecColor;
+        ctx.fillStyle = vecColor;
+        ctx.lineWidth = 1.35;
+
+        // Shaft
+        ctx.beginPath();
+        ctx.moveTo(-len * 0.5, 0);
+        ctx.lineTo(len * 0.5, 0);
+        ctx.stroke();
+
+        // Arrowhead chevron
+        ctx.beginPath();
+        ctx.moveTo(len * 0.5, 0);
+        ctx.lineTo(len * 0.5 - 5.5, -3.2);
+        ctx.moveTo(len * 0.5, 0);
+        ctx.lineTo(len * 0.5 - 5.5, 3.2);
+        ctx.stroke();
+
+        // Subtle tail dot anchor
+        ctx.beginPath();
+        ctx.arc(-len * 0.5, 0, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+
+        if (zoom >= 1.25) {
+          ctx.fillStyle = 'rgba(203, 213, 225, 0.68)';
+          ctx.font = `500 8px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          ctx.fillText(`${Math.round(vec.speedKt)}kt`, vx, vy + 15);
+        }
+      }
+      ctx.restore();
+    }
+
     // Selected flight flat vector route paths with directional arrowheads
     if (showRouteOverlay && selectedFlightId) {
       const selectedPf = sim.flights.find((f) => f.flightId === selectedFlightId);
@@ -705,6 +846,10 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
     showRouteOverlay,
     showTrails,
     showVehicles,
+    showWeatherRadar,
+    showWindVectors,
+    radarOpacity,
+    weather,
     hoveredVehicle,
     nodeMap,
     irlBaselineFlight,
@@ -816,6 +961,39 @@ export const AirfieldCanvas: React.FC<AirfieldCanvasProps> = ({
         style={{ width: size.width, height: size.height }}
         className="block rounded border border-[#262B36] cursor-grab active:cursor-grabbing bg-[#0F1115]"
       />
+
+      {/* Nocturnal Tower Weather Radar & Wind HUD */}
+      {(showWeatherRadar || showWindVectors) && weather && (
+        <div
+          data-testid="weather-radar-hud"
+          className="absolute bottom-2 left-2 sm:bottom-2.5 sm:left-2.5 z-10 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded border border-[#262B36] bg-[#0F1115]/92 text-[10px] font-mono tabular-nums text-[#D1D5DB] space-y-1 pointer-events-none max-w-[calc(100%-16px)]"
+        >
+          <div className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap">
+            <span className="text-[#38BDF8] font-semibold">
+              {String(weather.windFromDeg).padStart(3, '0')}°/{Math.round(weather.windSpeedKt)}kt
+            </span>
+            <span className="text-[#6B7280]">·</span>
+            <span className="text-[#F59E0B]">G{Math.round(weather.gustKt)}</span>
+            <span className="text-[#6B7280]">·</span>
+            <span className="text-[#9CA3AF]">{weather.visibilityKm.toFixed(1)} km</span>
+          </div>
+          {showWeatherRadar && (
+            <div className="flex items-center gap-2">
+              <div
+                aria-hidden="true"
+                className="w-20 sm:w-24 h-1.5 rounded-sm overflow-hidden shrink-0"
+                style={{
+                  background:
+                    'linear-gradient(90deg, #1D4ED8 0%, #38BDF8 28%, #10B981 55%, #D97706 78%, #DC2626 100%)',
+                }}
+              />
+              <span className="text-[9px] text-[#9CA3AF] whitespace-nowrap">
+                15–55+ dBZ · Max {Math.round(weather.maxDbz)}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Nocturnal Tower Zoom & Fit Controls */}
       <div

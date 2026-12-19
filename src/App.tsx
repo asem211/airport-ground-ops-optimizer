@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Bookmark,
   CloudUpload,
+  HelpCircle,
   Loader2,
   Pause,
   Play,
@@ -24,9 +25,9 @@ import { AirportBuilderView } from './components/AirportBuilderView';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CloudWorkspaceView } from './components/CloudWorkspaceView';
 import { GateGantt } from './components/GateGantt';
-import { GeographicAirfieldMap } from './components/GeographicAirfieldMap';
 import { IrlCompareView } from './components/IrlCompareView';
 import { SavedScenariosDrawer } from './components/SavedScenariosDrawer';
+import { TutorialOverlay, type TutorialStep } from './components/TutorialOverlay';
 import { ValidatorView } from './components/ValidatorView';
 import { formatSimClock, formatSimShort } from './components/formatTime';
 import type {
@@ -55,9 +56,68 @@ import {
 } from './services/cloudStore';
 
 type NavTab = 'airfield' | 'builder' | 'irl' | 'benchmarks' | 'validator' | 'cloud';
-type MapMode = 'schematic' | 'geo';
 
 const CUSTOM_AIRPORTS_KEY = 'aeroturn_custom_airports_v1';
+const TUTORIAL_DONE_KEY = 'aeroturn_tutorial_done_v1';
+
+const TUTORIAL_STEPS: TutorialStep[] = [
+  {
+    id: 'airport-controls',
+    targetSelector: '[data-tour="airport-controls"]',
+    title: 'Airfield & Traffic Presets',
+    body: 'Switch between real-world hub graphs (EDDM, KJFK, EDDF, LFPG) or custom layouts you build, and pick traffic banks from Normal Hub Operations to Storm Bank.',
+    actionHint: 'Tip: Pick "Storm Bank Cascading Delays" to see convective radar cells and gusts intensify.',
+    placement: 'bottom',
+  },
+  {
+    id: 'planner-modes',
+    targetSelector: '[data-tour="planner-modes"]',
+    title: 'Compare Optimization Strategies',
+    body: 'Toggle between B0 Naive FCFS, B1 Smart Heuristic, full CP-SAT + SIPP Optimizer, and ML-assisted Optimizer to measure delay and taxi-out deltas immediately.',
+    actionHint: 'KPIs below recalculate deterministically in the Python backend.',
+    placement: 'bottom',
+  },
+  {
+    id: 'disruptions',
+    targetSelector: '[data-tour="disruptions"]',
+    title: 'Live Disruption Injection',
+    body: 'Inject a +20m arrival delay wave or close the primary departure runway mid-bank to trigger rolling-horizon replanning while preserving frozen active flights.',
+    actionHint: 'Watch the Plan Stability card track churn and zero hard violations.',
+    placement: 'bottom',
+  },
+  {
+    id: 'airfield-radar',
+    targetSelector: '[data-tour="airfield-radar"]',
+    title: 'Airfield Canvas, Weather Radar & Wind',
+    body: 'Zoom and pan across the scaled CAD airfield. Enable Weather Radar for drifting dBZ precipitation cells and Wind Vectors for dynamic downwind flow arrows.',
+    actionHint: 'Scroll to zoom, drag to pan, and click any aircraft to trace its SIPP route.',
+    placement: 'right',
+  },
+  {
+    id: 'flight-inspector',
+    targetSelector: '[data-tour="flight-inspector"]',
+    title: 'A-CDM Milestones & Departure Queue',
+    body: 'Inspect each flight’s AIBT, TOBT, TSAT, TTOT, SIPP hold time, and exact taxiway route. Select rows from the queue to track wake-vortex spacing S(i,j).',
+    actionHint: 'Click any flight row or aircraft tag to highlight it across the canvas and Gantt.',
+    placement: 'left',
+  },
+  {
+    id: 'gate-gantt',
+    targetSelector: '[data-tour="gate-gantt"]',
+    title: 'Gate & Remote Stand Timeline',
+    body: 'Verify contact gate assignments, turnaround buffers, widebody wingspan neighbor caps, and overnight remote-stand towing schedules across the entire bank.',
+    actionHint: 'Blocks sync bidirectionally with the active flight inspector.',
+    placement: 'top',
+  },
+  {
+    id: 'workspace-tabs',
+    targetSelector: '[data-tour="workspace-tabs"], [data-tour="workspace-tabs-mobile"]',
+    title: 'Full Engineering Suite',
+    body: 'Design custom airfields in Airport Builder, compare against real logs in IRL Replay, run 30-seed suites in Benchmarks & ML, and audit hard rules in Plan Validator.',
+    actionHint: 'Click Tour in the top bar anytime to replay this guide.',
+    placement: 'bottom',
+  },
+];
 
 const MODE_OPTIONS: { id: PlannerMode; label: string }[] = [
   { id: 'B0_NAIVE', label: 'B0 Naive' },
@@ -117,9 +177,12 @@ export default function App() {
 
   const [scenario, setScenario] = useState<ScenarioConfig | null>(null);
   const [plannerMode, setPlannerMode] = useState<PlannerMode>('OPTIMIZER');
-  const [mapMode, setMapMode] = useState<MapMode>('schematic');
-  const [basemapOpacity, setBasemapOpacity] = useState<number>(0.78);
   const [savedDrawerOpen, setSavedDrawerOpen] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('tour') === '1';
+  });
+  const [tutorialStepIndex, setTutorialStepIndex] = useState<number>(0);
 
   // Backend-computed simulation artifacts
   const [simState, setSimState] = useState<SimulationResult | null>(null);
@@ -143,6 +206,9 @@ export default function App() {
   const [showRouteOverlay, setShowRouteOverlay] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [showVehicles, setShowVehicles] = useState(true);
+  const [showWeatherRadar, setShowWeatherRadar] = useState(true);
+  const [showWindVectors, setShowWindVectors] = useState(true);
+  const [radarOpacity, setRadarOpacity] = useState<number>(0.6);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Firebase Auth & Cloud state
@@ -662,7 +728,7 @@ export default function App() {
             </span>
           </div>
 
-          <nav aria-label="Primary" className="hidden lg:flex items-center gap-5">
+          <nav aria-label="Primary" data-tour="workspace-tabs" className="hidden lg:flex items-center gap-5">
             {navItems.map((item) => (
               <button
                 key={item.id}
@@ -680,6 +746,20 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              aria-label="Start tutorial tour"
+              onClick={() => {
+                setActiveTab('airfield');
+                setTutorialStepIndex(0);
+                setTutorialOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] transition-colors whitespace-nowrap shrink-0"
+            >
+              <HelpCircle className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span className="hidden sm:inline">Tour</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setSavedDrawerOpen(true)}
@@ -713,6 +793,7 @@ export default function App() {
         {/* Mobile / Tablet Navigation Row */}
         <nav
           aria-label="Mobile sections"
+          data-tour="workspace-tabs-mobile"
           className="lg:hidden border-t border-[#262B36] px-4 py-1.5 flex items-center gap-2 overflow-x-auto"
         >
           {navItems.map((item) => (
@@ -762,48 +843,51 @@ export default function App() {
               className="border border-[#262B36] bg-[#161920] rounded px-4 py-3 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex flex-wrap items-center gap-2.5 w-full xl:w-auto">
-                <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
-                  <span>Airport</span>
-                  <select
-                    aria-label="Airport preset"
-                    value={activeAirport.id}
-                    onChange={(e) => void handleSelectAirport(e.target.value)}
-                    className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs font-mono text-[#F3F4F6] max-w-[210px]"
-                  >
-                    {allAirports.map((ap) => {
-                      const code = ap.icao || ap.iata;
-                      const label = ap.name.startsWith(code) ? ap.name : `${code} — ${ap.name}`;
-                      return (
-                        <option key={ap.id} value={ap.id}>
-                          {label}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
+                <div data-tour="airport-controls" className="flex flex-wrap items-center gap-2.5">
+                  <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
+                    <span>Airport</span>
+                    <select
+                      aria-label="Airport preset"
+                      value={activeAirport.id}
+                      onChange={(e) => void handleSelectAirport(e.target.value)}
+                      className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs font-mono text-[#F3F4F6] max-w-[210px]"
+                    >
+                      {allAirports.map((ap) => {
+                        const code = ap.icao || ap.iata;
+                        const label = ap.name.startsWith(code) ? ap.name : `${code} — ${ap.name}`;
+                        return (
+                          <option key={ap.id} value={ap.id}>
+                            {label}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
 
-                <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
-                  <span>Traffic</span>
-                  <select
-                    aria-label="Scenario preset"
-                    value={scenario.id}
-                    onChange={(e) => void handleSelectPreset(e.target.value)}
-                    className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs text-[#F3F4F6]"
-                  >
-                    {scenarioPresets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                    {!scenarioPresets.some((p) => p.id === scenario.id) && (
-                      <option value={scenario.id}>{scenario.name}</option>
-                    )}
-                  </select>
-                </label>
+                  <label className="flex items-center gap-1.5 text-xs text-[#9CA3AF]">
+                    <span>Traffic</span>
+                    <select
+                      aria-label="Scenario preset"
+                      value={scenario.id}
+                      onChange={(e) => void handleSelectPreset(e.target.value)}
+                      className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs text-[#F3F4F6]"
+                    >
+                      {scenarioPresets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                      {!scenarioPresets.some((p) => p.id === scenario.id) && (
+                        <option value={scenario.id}>{scenario.name}</option>
+                      )}
+                    </select>
+                  </label>
+                </div>
 
                 <div
                   role="group"
                   aria-label="Planner mode"
+                  data-tour="planner-modes"
                   className="grid grid-cols-2 sm:flex items-center gap-1 p-0.5 bg-[#0F1115] border border-[#262B36] rounded w-full sm:w-auto"
                 >
                   {MODE_OPTIONS.map((m) => (
@@ -883,7 +967,7 @@ export default function App() {
               </div>
 
               {/* Disruptions & Save */}
-              <div className="flex flex-wrap items-center gap-2">
+              <div data-tour="disruptions" className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void handleInjectDelayWave()}
@@ -1027,59 +1111,21 @@ export default function App() {
             {/* Primary Airfield Viewport + Inspector */}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
               <div className="xl:col-span-8 space-y-3">
-                <div className="border border-[#262B36] bg-[#161920] rounded p-3 space-y-2.5">
-                  {/* Map Toolbar with Schematic | Geographic Map toggle */}
+                <div
+                  data-tour="airfield-radar"
+                  className="border border-[#262B36] bg-[#161920] rounded p-3 space-y-2.5"
+                >
+                  {/* Airfield Canvas & Weather Overlay Toolbar */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                      <div
-                        role="group"
-                        aria-label="Map projection mode"
-                        className="inline-flex items-center p-0.5 bg-[#0F1115] border border-[#262B36] rounded"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setMapMode('schematic')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
-                            mapMode === 'schematic'
-                              ? 'bg-[#2563EB] text-white'
-                              : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
-                          }`}
-                        >
-                          Schematic
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setMapMode('geo')}
-                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
-                            mapMode === 'geo'
-                              ? 'bg-[#2563EB] text-white'
-                              : 'text-[#9CA3AF] hover:text-[#F3F4F6]'
-                          }`}
-                        >
-                          Geographic Map
-                        </button>
-                      </div>
-
-                      {mapMode === 'geo' && (
-                        <label className="inline-flex items-center gap-2 text-[11px] font-mono text-[#9CA3AF]">
-                          <span>Basemap</span>
-                          <input
-                            aria-label="Geographic basemap opacity"
-                            type="range"
-                            min={0.15}
-                            max={1}
-                            step={0.05}
-                            value={basemapOpacity}
-                            onChange={(e) => setBasemapOpacity(Number(e.target.value))}
-                            className="w-20 accent-[#38BDF8]"
-                          />
-                          <span>{Math.round(basemapOpacity * 100)}%</span>
-                        </label>
-                      )}
-
-                      <span className="hidden sm:inline font-medium text-[#D1D5DB]">
+                      <span className="font-medium text-[#F3F4F6]">
                         {activeAirport.name}
                       </span>
+                      {sim.weather && (
+                        <span className="hidden sm:inline font-mono text-[11px] text-[#9CA3AF]">
+                          · {sim.weather.label}
+                        </span>
+                      )}
                       {isComputing && (
                         <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#38BDF8]">
                           <Loader2 className="w-3 h-3 animate-spin" /> Solving
@@ -1088,7 +1134,40 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-xs">
-                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={showWeatherRadar}
+                          onChange={(e) => setShowWeatherRadar(e.target.checked)}
+                          className="accent-[#38BDF8]"
+                        />
+                        <span>Weather Radar</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={showWindVectors}
+                          onChange={(e) => setShowWindVectors(e.target.checked)}
+                          className="accent-[#38BDF8]"
+                        />
+                        <span>Wind Vectors</span>
+                      </label>
+                      {showWeatherRadar && (
+                        <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#9CA3AF] whitespace-nowrap">
+                          <span>Radar</span>
+                          <input
+                            aria-label="Radar layer opacity"
+                            type="range"
+                            min={0.2}
+                            max={0.95}
+                            step={0.05}
+                            value={radarOpacity}
+                            onChange={(e) => setRadarOpacity(Number(e.target.value))}
+                            className="w-16 accent-[#38BDF8]"
+                          />
+                        </label>
+                      )}
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer whitespace-nowrap">
                         <input
                           type="checkbox"
                           checked={showRouteOverlay}
@@ -1097,7 +1176,7 @@ export default function App() {
                         />
                         <span>SIPP Route</span>
                       </label>
-                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer whitespace-nowrap">
                         <input
                           type="checkbox"
                           checked={showTrails}
@@ -1106,44 +1185,32 @@ export default function App() {
                         />
                         <span>Trails</span>
                       </label>
-                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+                      <label className="inline-flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer whitespace-nowrap">
                         <input
                           type="checkbox"
                           checked={showVehicles}
                           onChange={(e) => setShowVehicles(e.target.checked)}
                           className="accent-[#38BDF8]"
                         />
-                        <span>GSE Vehicles</span>
+                        <span>GSE</span>
                       </label>
                     </div>
                   </div>
 
-                  {mapMode === 'schematic' ? (
-                    <AirfieldCanvas
-                      airport={activeAirport}
-                      sim={sim}
-                      simTimeSec={simTimeSec}
-                      selectedFlightId={selectedFlightId}
-                      onSelectFlight={setSelectedFlightId}
-                      showRouteOverlay={showRouteOverlay}
-                      showTrails={showTrails}
-                      showVehicles={showVehicles}
-                      irlBaselineFlight={irlBaselineFlight}
-                    />
-                  ) : (
-                    <GeographicAirfieldMap
-                      airport={activeAirport}
-                      sim={sim}
-                      simTimeSec={simTimeSec}
-                      selectedFlightId={selectedFlightId}
-                      onSelectFlight={setSelectedFlightId}
-                      showRouteOverlay={showRouteOverlay}
-                      showTrails={showTrails}
-                      showVehicles={showVehicles}
-                      basemapOpacity={basemapOpacity}
-                      irlBaselineFlight={irlBaselineFlight}
-                    />
-                  )}
+                  <AirfieldCanvas
+                    airport={activeAirport}
+                    sim={sim}
+                    simTimeSec={simTimeSec}
+                    selectedFlightId={selectedFlightId}
+                    onSelectFlight={setSelectedFlightId}
+                    showRouteOverlay={showRouteOverlay}
+                    showTrails={showTrails}
+                    showVehicles={showVehicles}
+                    showWeatherRadar={showWeatherRadar}
+                    showWindVectors={showWindVectors}
+                    radarOpacity={radarOpacity}
+                    irlBaselineFlight={irlBaselineFlight}
+                  />
 
                   {/* Timeline Scrubber */}
                   <div className="flex items-center gap-3 pt-1">
@@ -1171,7 +1238,7 @@ export default function App() {
               </div>
 
               {/* Right Operational Inspector */}
-              <div className="xl:col-span-4 space-y-4">
+              <div data-tour="flight-inspector" className="xl:col-span-4 space-y-4">
                 <div className="border border-[#262B36] bg-[#161920] rounded p-4 space-y-3">
                   <div className="flex items-center justify-between border-b border-[#262B36] pb-2">
                     <h3 className="text-sm font-semibold text-[#F3F4F6]">
@@ -1312,13 +1379,15 @@ export default function App() {
               </div>
             </div>
 
-            <GateGantt
-              airport={activeAirport}
-              sim={sim}
-              simTimeSec={simTimeSec}
-              selectedFlightId={selectedFlightId}
-              onSelectFlight={setSelectedFlightId}
-            />
+            <div data-tour="gate-gantt">
+              <GateGantt
+                airport={activeAirport}
+                sim={sim}
+                simTimeSec={simTimeSec}
+                selectedFlightId={selectedFlightId}
+                onSelectFlight={setSelectedFlightId}
+              />
+            </div>
           </>
         )}
 
@@ -1397,6 +1466,25 @@ export default function App() {
             }).then((rec) => setCloudScenarios((prev) => [rec, ...prev]));
           }
           showNotice(`Saved "${item.name}" to Saved Scenarios Library.`);
+        }}
+      />
+
+      <TutorialOverlay
+        open={tutorialOpen}
+        steps={TUTORIAL_STEPS}
+        stepIndex={tutorialStepIndex}
+        onStepChange={(idx) => {
+          setActiveTab('airfield');
+          setTutorialStepIndex(idx);
+        }}
+        onClose={(completed) => {
+          setTutorialOpen(false);
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(TUTORIAL_DONE_KEY, completed ? 'done' : 'skipped');
+          }
+          if (completed) {
+            showNotice('Tutorial complete. Click Tour in the header anytime to revisit.');
+          }
         }}
       />
     </div>

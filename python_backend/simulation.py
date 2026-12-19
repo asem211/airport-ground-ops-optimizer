@@ -22,6 +22,7 @@ from .models import (
 from .runway_sequencer import sequence_departures
 from .sipp_router import ReservationTable, plan_sipp_route
 from .validator import validate_plan
+from .weather import build_weather_field
 
 FROZEN_HORIZON_SEC = 900
 ROLLING_WORKLOAD_CAP_K = 3
@@ -932,6 +933,9 @@ def run_simulation(
     tow_count = sum(1 for f in planned_flights if f["requiresTow"]) * 2
     t1 = time.perf_counter()
     ml_model = get_ml_congestion_model() if mode == "OPTIMIZER_ML" else None
+    sim_start_sec = max(0, int(math.floor(min_time)))
+    sim_end_sec = int(math.ceil(max_time))
+    weather_field = build_weather_field(scenario, apt, sim_start_sec, sim_end_sec)
 
     return {
         "scenarioId": scenario["id"],
@@ -939,14 +943,15 @@ def run_simulation(
         "airportId": apt["id"],
         "mode": mode,
         "seed": scenario.get("seed", 101),
-        "startSec": max(0, int(math.floor(min_time))),
-        "endSec": int(math.ceil(max_time)),
+        "startSec": sim_start_sec,
+        "endSec": sim_end_sec,
         "activeFlow": active_flow,
         "closedRunwayId": closed_rwy_id,
         "flights": planned_flights,
         "vehicles": vehicles,
         "events": events,
         "validation": validation,
+        "weather": weather_field,
         "kpis": {
             "totalDelayMin": round(total_delay_sec / 60.0, 1),
             "avgDelayMin": avg_delay_min,

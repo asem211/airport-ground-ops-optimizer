@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readWorldArtifactsAtTime } from './artifactReader';
+import { readWorldArtifactsAtTime, sampleWeatherAtTime } from './artifactReader';
 import type { SimulationResult } from './types';
 
 test('artifactReader interpolates backend WGS84 & conformal XY samples accurately', () => {
@@ -124,4 +124,43 @@ test('artifactReader interpolates backend WGS84 & conformal XY samples accuratel
   assert.equal(standOccupied.standStatus.get('G1')?.status, 'OCCUPIED');
   const standBuffer = readWorldArtifactsAtTime(mockSim, 600);
   assert.equal(standBuffer.standStatus.get('G1')?.status, 'BUFFER');
+});
+
+test('sampleWeatherAtTime drifts precipitation cells and modulates wind vectors', () => {
+  const weather = {
+    condition: 'CONVECTIVE_STORM' as const,
+    label: 'Convective Rain Band',
+    referenceSec: 100,
+    windFromDeg: 270,
+    windSpeedKt: 24,
+    gustKt: 36,
+    visibilityKm: 3.2,
+    maxDbz: 54,
+    cells: [
+      {
+        id: 'C1',
+        x0: 800,
+        y0: 500,
+        rx: 200,
+        ry: 120,
+        rotationDeg: 20,
+        dbz: 54,
+        driftVx: 2.0,
+        driftVy: 0.0,
+        phase: 0,
+      },
+    ],
+    windVectors: [
+      { id: 'W1', x: 600, y: 400, fromDeg: 270, toDeg: 90, speedKt: 24, phase: 0 },
+    ],
+  };
+
+  const t0 = sampleWeatherAtTime(weather, 100);
+  const t1 = sampleWeatherAtTime(weather, 200);
+  assert.ok(t0 && t1);
+  assert.equal(t0.cells[0].x, 800);
+  assert.equal(t1.cells[0].x, 1000);
+  assert.equal(t1.maxDbz, 54);
+  assert.ok(t1.windVectors[0].speedKt > 0);
+  assert.ok(t1.windVectors[0].toDeg >= 0 && t1.windVectors[0].toDeg < 360);
 });

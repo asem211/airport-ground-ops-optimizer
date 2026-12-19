@@ -2,9 +2,11 @@ import type {
   FlightLifecycleState,
   LiveAircraftState,
   LiveVehicleState,
+  LiveWeatherState,
   LiveWorldSnapshot,
   PlannedFlight,
   SimulationResult,
+  WeatherField,
 } from './types';
 
 /**
@@ -139,4 +141,67 @@ export function readWorldArtifactsAtTime(
   }
 
   return { aircraft, vehicles, standStatus };
+}
+
+const WORLD_W = 2400;
+const WORLD_H = 1300;
+const WX_MARGIN = 260;
+
+function wrapCoord(val: number, span: number, margin: number): number {
+  const min = -margin;
+  const max = span + margin;
+  const range = max - min;
+  return ((((val - min) % range) + range) % range) + min;
+}
+
+/**
+ * Interpolates backend-supplied weather radar cells and wind vectors at sim time t.
+ */
+export function sampleWeatherAtTime(
+  weather: WeatherField | undefined,
+  timeSec: number,
+  animPhaseSec = 0,
+): LiveWeatherState | null {
+  if (!weather) return null;
+  const dt = Math.max(0, timeSec - weather.referenceSec);
+  const pulsePhase = dt * 0.008 + animPhaseSec * 0.7;
+
+  const cells = weather.cells.map((c) => {
+    const rawX = c.x0 + c.driftVx * dt;
+    const rawY = c.y0 + c.driftVy * dt;
+    const pulse = 1 + Math.sin(pulsePhase + c.phase) * 0.05;
+    return {
+      id: c.id,
+      x: wrapCoord(rawX, WORLD_W, WX_MARGIN),
+      y: wrapCoord(rawY, WORLD_H, WX_MARGIN),
+      rx: c.rx * pulse,
+      ry: c.ry * pulse,
+      rotationDeg: c.rotationDeg,
+      dbz: c.dbz,
+    };
+  });
+
+  const windVectors = weather.windVectors.map((w) => {
+    const gustWave = Math.sin(pulsePhase * 1.4 + w.phase) * 2.5;
+    const dirWave = Math.cos(pulsePhase * 0.9 + w.phase) * 4.5;
+    return {
+      id: w.id,
+      x: w.x,
+      y: w.y,
+      toDeg: (w.toDeg + dirWave + 360) % 360,
+      speedKt: Math.max(3, Number((w.speedKt + gustWave).toFixed(1))),
+    };
+  });
+
+  return {
+    condition: weather.condition,
+    label: weather.label,
+    windFromDeg: weather.windFromDeg,
+    windSpeedKt: weather.windSpeedKt,
+    gustKt: weather.gustKt,
+    visibilityKm: weather.visibilityKm,
+    maxDbz: weather.maxDbz,
+    cells,
+    windVectors,
+  };
 }

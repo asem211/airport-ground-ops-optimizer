@@ -347,6 +347,68 @@ export interface SimulationKPIs {
   computeTimeMs: number;
 }
 
+export interface PrecipitationCell {
+  id: string;
+  x0: number;
+  y0: number;
+  rx: number;
+  ry: number;
+  rotationDeg: number;
+  dbz: number;
+  driftVx: number;
+  driftVy: number;
+  phase: number;
+}
+
+export interface WindVectorSpec {
+  id: string;
+  x: number;
+  y: number;
+  fromDeg: number;
+  toDeg: number;
+  speedKt: number;
+  phase: number;
+}
+
+export interface WeatherField {
+  condition: 'CONVECTIVE_STORM' | 'MODERATE_SHOWERS' | 'LIGHT_CELLS';
+  label: string;
+  referenceSec: number;
+  windFromDeg: number;
+  windSpeedKt: number;
+  gustKt: number;
+  visibilityKm: number;
+  maxDbz: number;
+  cells: PrecipitationCell[];
+  windVectors: WindVectorSpec[];
+}
+
+export interface LiveWeatherState {
+  condition: WeatherField['condition'];
+  label: string;
+  windFromDeg: number;
+  windSpeedKt: number;
+  gustKt: number;
+  visibilityKm: number;
+  maxDbz: number;
+  cells: {
+    id: string;
+    x: number;
+    y: number;
+    rx: number;
+    ry: number;
+    rotationDeg: number;
+    dbz: number;
+  }[];
+  windVectors: {
+    id: string;
+    x: number;
+    y: number;
+    toDeg: number;
+    speedKt: number;
+  }[];
+}
+
 export interface SimulationResult {
   scenarioId: string;
   scenarioName: string;
@@ -361,6 +423,7 @@ export interface SimulationResult {
   vehicles: VehicleTrajectory[];
   events: OpsEvent[];
   validation: ValidationReport;
+  weather?: WeatherField;
   kpis: SimulationKPIs;
   mlMetrics?: {
     analyticMaeSec: number;

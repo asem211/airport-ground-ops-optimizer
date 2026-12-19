@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "leaflet/dist/leaflet.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
@@ -30,51 +29,6 @@
   .font-mono {
     font-family: var(--font-mono);
   }
-}
-
-/* Nocturnal Tower Leaflet Overrides */
-.leaflet-container {
-  background: #0F1115 !important;
-  font-family: var(--font-body);
-}
-
-.leaflet-control-attribution {
-  background: rgba(15, 17, 21, 0.85) !important;
-  color: #64748B !important;
-  border-top: 1px solid #262B36 !important;
-  border-left: 1px solid #262B36 !important;
-  font-size: 10px !important;
-}
-
-.leaflet-control-attribution a {
-  color: #94A3B8 !important;
-}
-
-.leaflet-bar a {
-  background-color: #161920 !important;
-  color: #CBD5E1 !important;
-  border-bottom-color: #262B36 !important;
-}
-
-.leaflet-bar a:hover {
-  background-color: #1E232D !important;
-  color: #F8FAFC !important;
-}
-
-.aeroturn-tag-tooltip {
-  background: rgba(15, 17, 21, 0.86) !important;
-  border: 1px solid #262B36 !important;
-  color: #F1F5F9 !important;
-  border-radius: 3px !important;
-  box-shadow: none !important;
-  padding: 2px 5px !important;
-  font-family: var(--font-mono) !important;
-  font-size: 10px !important;
-  line-height: 1.25 !important;
-}
-
-.aeroturn-tag-tooltip::before {
-  display: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
