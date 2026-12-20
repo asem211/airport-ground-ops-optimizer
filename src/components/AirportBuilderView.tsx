@@ -6,6 +6,7 @@ import {
   Download,
   Eraser,
   GitBranch,
+  Hand,
   Layers,
   MousePointer,
   PlaneLanding,
@@ -37,6 +38,7 @@ import { AiBuilderChat } from './AiBuilderChat';
 
 type BuilderTool =
   | 'SELECT'
+  | 'PAN'
   | 'RUNWAY'
   | 'TAXI_STRAIGHT'
   | 'TAXI_CURVE'
@@ -133,18 +135,64 @@ function createBlankStarterAirport(): AirportDefinition {
 }
 
 const TOOL_ITEMS: { id: BuilderTool; label: string; icon: React.ReactNode; hint: string }[] = [
-  { id: 'SELECT', label: 'Select / Move', icon: <MousePointer className="w-3.5 h-3.5" />, hint: 'Inspect or drag nodes' },
+  { id: 'SELECT', label: 'Select / Move', icon: <MousePointer className="w-3.5 h-3.5" />, hint: 'Inspect, drag nodes, or drag empty canvas to pan' },
+  { id: 'PAN', label: 'Pan / Move Map', icon: <Hand className="w-3.5 h-3.5" />, hint: 'Drag anywhere to move airfield canvas' },
   { id: 'RUNWAY', label: 'Runway Segment', icon: <PlaneLanding className="w-3.5 h-3.5" />, hint: 'Place runway + hold + exits' },
-  { id: 'TAXI_STRAIGHT', label: 'Taxiway Straight', icon: <Waypoints className="w-3.5 h-3.5" />, hint: 'Click start then end node' },
-  { id: 'TAXI_CURVE', label: 'Taxiway Curve', icon: <GitBranch className="w-3.5 h-3.5" />, hint: '90°/45° curved junction' },
-  { id: 'TAXI_INT', label: 'Taxi Intersection', icon: <PlusSquare className="w-3.5 h-3.5" />, hint: 'Drop junction & auto-snap' },
-  { id: 'HOLD_POINT', label: 'Holding Point', icon: <Compass className="w-3.5 h-3.5" />, hint: 'Runway entry hold bar' },
+  { id: 'TAXI_STRAIGHT', label: 'Taxiway Straight', icon: <Waypoints className="w-3.5 h-3.5" />, hint: 'Click start then end (or runway)' },
+  { id: 'TAXI_CURVE', label: 'Taxiway Curve', icon: <GitBranch className="w-3.5 h-3.5" />, hint: 'True Bezier arc (R flips bend)' },
+  { id: 'TAXI_INT', label: 'Taxi Intersection', icon: <PlusSquare className="w-3.5 h-3.5" />, hint: 'Drop junction or split runway' },
+  { id: 'HOLD_POINT', label: 'Holding Point', icon: <Compass className="w-3.5 h-3.5" />, hint: 'Click runway to attach hold point' },
   { id: 'CONTACT_GATE', label: 'Contact Gate', icon: <Layers className="w-3.5 h-3.5" />, hint: 'ICAO A–F + Schengen' },
   { id: 'REMOTE_STAND', label: 'Remote Stand', icon: <Layers className="w-3.5 h-3.5" />, hint: 'Apron remote pad' },
   { id: 'TERMINAL', label: 'Terminal Block', icon: <Square className="w-3.5 h-3.5" />, hint: 'Concourse building' },
   { id: 'SERVICE_ROAD', label: 'Service Road', icon: <Waypoints className="w-3.5 h-3.5" />, hint: 'Connect GSE service lane' },
   { id: 'ERASER', label: 'Eraser', icon: <Eraser className="w-3.5 h-3.5" />, hint: 'Delete node, edge or pad' },
 ];
+
+function computeCurveControlPoint(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  sign = 1,
+  ratio = 0.28,
+): { cx: number; cy: number } {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.max(1, Math.hypot(dx, dy));
+  const nx = -dy / len;
+  const ny = dx / len;
+  const bend = Math.max(36, Math.min(180, len * ratio)) * sign;
+  return {
+    cx: Math.round((ax + bx) / 2 + nx * bend),
+    cy: Math.round((ay + by) / 2 + ny * bend),
+  };
+}
+
+function edgePathD(a: AirfieldNode, b: AirfieldNode, ed: AirfieldEdge): string {
+  if (ed.curve) {
+    return `M ${a.x} ${a.y} Q ${ed.curve.cx} ${ed.curve.cy} ${b.x} ${b.y}`;
+  }
+  return `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
+}
+
+function projectPointToSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): { x: number; y: number; t: number; dist: number } {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  if (len2 < 1) return { x: ax, y: ay, t: 0, dist: Math.hypot(px - ax, py - ay) };
+  const t = Math.max(0.08, Math.min(0.92, ((px - ax) * vx + (py - ay) * vy) / len2));
+  const x = ax + vx * t;
+  const y = ay + vy * t;
+  return { x, y, t, dist: Math.hypot(px - x, py - y) };
+}
 
 export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
   initialAirport,
@@ -163,14 +211,27 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
   const [pendingGateCode, setPendingGateCode] = useState<IcaoCode>('E');
   const [pendingSchengen, setPendingSchengen] = useState(true);
   const [pendingFromNodeId, setPendingFromNodeId] = useState<string | null>(null);
+  const [curveSign, setCurveSign] = useState<1 | -1>(1);
+  const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
+  const [hoverRwySnap, setHoverRwySnap] = useState<{
+    runwayId: string;
+    edgeId: string;
+    x: number;
+    y: number;
+    nx: number;
+    ny: number;
+  } | null>(null);
 
   // Viewport zoom / pan (atomic state so wheel zoom never double-pans)
   const [view, setView] = useState({ zoom: 1, panX: 0, panY: 0 });
   const zoom = view.zoom;
   const pan = { x: view.panX, y: view.panY };
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [draggingCurveEdgeId, setDraggingCurveEdgeId] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [spaceDown, setSpaceDown] = useState(false);
   const panStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
+  const panMovedRef = useRef(false);
 
   // Selected entities
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -214,15 +275,28 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
     setStatusNote('Reverted last builder change.');
   };
 
-  // Keyboard 'R' rotation shortcut when not typing in inputs
+  // Keyboard 'R' rotation / curve flip & Space pan shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setSpaceDown(true);
+        return;
+      }
+      if (e.key === 'Escape') {
+        setPendingFromNodeId(null);
+        return;
+      }
       if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
+        if (activeTool === 'TAXI_CURVE') {
+          setCurveSign((s) => (s === 1 ? -1 : 1));
+          setStatusNote(`Curve bend flipped ${curveSign === 1 ? 'counter-clockwise' : 'clockwise'}.`);
+        }
         setPlacementAngleDeg((prev) => (prev + 45) % 360);
-        if (selectedRunwayId) {
+        if (selectedRunwayId && activeTool !== 'TAXI_CURVE') {
           setAirport((cur) => {
             const next = cloneAirport(cur);
             const rwy = next.runways.find((r) => r.id === selectedRunwayId);
@@ -248,9 +322,16 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
         }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpaceDown(false);
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedRunwayId]);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [selectedRunwayId, activeTool, curveSign]);
 
   // Smooth cursor-anchored mouse wheel zoom on builder SVG
   useEffect(() => {
@@ -332,10 +413,122 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
     }
   };
 
+  const findNearestRunwayAttachment = (wx: number, wy: number) => {
+    let best: {
+      runwayId: string;
+      edgeId: string;
+      x: number;
+      y: number;
+      nx: number;
+      ny: number;
+      dist: number;
+    } | null = null;
+    for (const rwy of airport.runways) {
+      const rwyNodes = new Set<string>([
+        rwy.thresholdNodeId,
+        ...(rwy.endNodeId ? [rwy.endNodeId] : []),
+        ...rwy.exitNodeIds,
+        ...(rwy.crossingNodeIds ?? []),
+      ]);
+      for (const ed of airport.edges) {
+        if (ed.isServiceRoad) continue;
+        if (!rwyNodes.has(ed.from) || !rwyNodes.has(ed.to)) continue;
+        const a = nodeMap.get(ed.from);
+        const b = nodeMap.get(ed.to);
+        if (!a || !b || a.kind.startsWith('AIR_') || b.kind.startsWith('AIR_')) continue;
+        const proj = projectPointToSegment(wx, wy, a.x, a.y, b.x, b.y);
+        if (proj.dist < 38 && (!best || proj.dist < best.dist)) {
+          const len = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+          best = {
+            runwayId: rwy.id,
+            edgeId: ed.id,
+            x: Math.round(proj.x),
+            y: Math.round(proj.y),
+            nx: -(b.y - a.y) / len,
+            ny: (b.x - a.x) / len,
+            dist: proj.dist,
+          };
+        }
+      }
+    }
+    return best;
+  };
+
+  const splitRunwayAndAttach = (
+    next: AirportDefinition,
+    snap: { runwayId: string; edgeId: string; x: number; y: number; nx: number; ny: number },
+    kind: 'RWY_EXIT' | 'HOLD_POINT',
+  ): AirfieldNode | null => {
+    const edIdx = next.edges.findIndex((e) => e.id === snap.edgeId);
+    const rwy = next.runways.find((r) => r.id === snap.runwayId);
+    if (edIdx < 0 || !rwy) return null;
+    const orig = next.edges[edIdx];
+    const stamp = Date.now().toString().slice(-3);
+    const exId = `RWY_${rwy.id}_EX_${next.nodes.length + 1}_${stamp}`;
+    const exNode: AirfieldNode = {
+      id: exId,
+      label: `${rwy.id} EX`,
+      kind: 'RWY_EXIT',
+      x: snap.x,
+      y: snap.y,
+      elevationFt: next.fieldElevationFt,
+    };
+    next.nodes.push(exNode);
+    const a = next.nodes.find((n) => n.id === orig.from);
+    const b = next.nodes.find((n) => n.id === orig.to);
+    const len1 = a ? Math.max(45, Math.round(Math.hypot(a.x - exNode.x, a.y - exNode.y) * 2.2)) : Math.round(orig.lengthM / 2);
+    const len2 = b ? Math.max(45, Math.round(Math.hypot(b.x - exNode.x, b.y - exNode.y) * 2.2)) : Math.round(orig.lengthM / 2);
+    next.edges.splice(
+      edIdx,
+      1,
+      { ...orig, id: `${orig.id}_A_${stamp}`, to: exId, lengthM: len1 },
+      { ...orig, id: `${orig.id}_B_${stamp}`, from: exId, lengthM: len2 },
+    );
+    if (!rwy.exitNodeIds.includes(exId)) {
+      rwy.exitNodeIds = [...rwy.exitNodeIds, exId];
+    }
+    if (kind === 'HOLD_POINT') {
+      const hpId = `HP_${rwy.id}_${next.nodes.filter((n) => n.kind === 'HOLD_POINT').length + 1}_${stamp}`;
+      const hpNode: AirfieldNode = {
+        id: hpId,
+        label: `HP ${rwy.id}`,
+        kind: 'HOLD_POINT',
+        x: Math.round(snap.x + snap.nx * 56),
+        y: Math.round(snap.y + snap.ny * 56),
+        elevationFt: next.fieldElevationFt,
+      };
+      next.nodes.push(hpNode);
+      next.edges.push({
+        id: `E_${hpId}_${exId}`,
+        from: hpId,
+        to: exId,
+        lengthM: 125,
+        bidirectional: true,
+        maxCode: 'F',
+        speedLimitMps: 9,
+      });
+      connectToNearestTaxiway(next, hpNode, 'F');
+      return hpNode;
+    }
+    return exNode;
+  };
+
   const handleCanvasClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (draggingNodeId) return;
+    if (draggingNodeId || draggingCurveEdgeId || panMovedRef.current || activeTool === 'PAN' || spaceDown) {
+      panMovedRef.current = false;
+      return;
+    }
     const { x, y } = toWorldCoords(e.clientX, e.clientY);
     const snapNode = findNearestNode(x, y);
+    const rawSvg = svgRef.current;
+    let rawWx = x;
+    let rawWy = y;
+    if (rawSvg) {
+      const rect = rawSvg.getBoundingClientRect();
+      rawWx = (((e.clientX - rect.left) / rect.width) * 2400 - pan.x) / zoom;
+      rawWy = (((e.clientY - rect.top) / rect.height) * 1300 - pan.y) / zoom;
+    }
+    const rwySnap = findNearestRunwayAttachment(rawWx, rawWy);
 
     if (activeTool === 'SELECT') {
       if (snapNode) {
@@ -370,44 +563,57 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
     if (activeTool === 'TAXI_STRAIGHT' || activeTool === 'SERVICE_ROAD' || activeTool === 'TAXI_CURVE') {
       const next = cloneAirport(airport);
       let targetNode = snapNode;
+      if (!targetNode && rwySnap && activeTool !== 'SERVICE_ROAD') {
+        targetNode = splitRunwayAndAttach(next, rwySnap, 'RWY_EXIT');
+      }
       if (!targetNode) {
-        const nid = `TWY_N_${next.nodes.length + 1}_${Date.now().toString().slice(-3)}`;
+        const nid = `${activeTool === 'SERVICE_ROAD' ? 'SVC' : 'TWY'}_N_${next.nodes.length + 1}_${Date.now().toString().slice(-3)}`;
         targetNode = {
           id: nid,
-          label: `T${next.nodes.filter((n) => n.kind === 'TAXI_INT').length + 1}`,
+          label: activeTool === 'SERVICE_ROAD' ? `SR${next.nodes.filter((n) => n.kind === 'SERVICE_NODE').length + 1}` : `T${next.nodes.filter((n) => n.kind === 'TAXI_INT').length + 1}`,
           kind: activeTool === 'SERVICE_ROAD' ? 'SERVICE_NODE' : 'TAXI_INT',
           x,
           y,
           elevationFt: next.fieldElevationFt,
         };
         next.nodes.push(targetNode);
-        if (activeTool === 'TAXI_CURVE' && !pendingFromNodeId) {
-          connectToNearestTaxiway(next, targetNode, 'F');
-          commitAirport(next, `Placed curved taxiway node ${targetNode.label}.`);
-          setSelectedNodeId(targetNode.id);
-          return;
-        }
       }
 
       if (!pendingFromNodeId) {
         setAirport(next);
         setPendingFromNodeId(targetNode.id);
-        setStatusNote(`Selected start ${targetNode.label}; click destination point.`);
+        setStatusNote(
+          activeTool === 'TAXI_CURVE'
+            ? `Curve start: ${targetNode.label}. Click destination node (press R to flip bend, Esc to cancel).`
+            : `Selected start ${targetNode.label}; click destination point (or runway).`,
+        );
       } else if (pendingFromNodeId !== targetNode.id) {
         const fromNode = next.nodes.find((n) => n.id === pendingFromNodeId);
         const lenM = fromNode ? Math.max(50, Math.round(Math.hypot(fromNode.x - targetNode.x, fromNode.y - targetNode.y) * 2.2)) : 180;
+        const curve =
+          activeTool === 'TAXI_CURVE' && fromNode
+            ? computeCurveControlPoint(fromNode.x, fromNode.y, targetNode.x, targetNode.y, curveSign)
+            : undefined;
+        const newEdgeId = `E_${pendingFromNodeId}_${targetNode.id}_${Date.now().toString().slice(-3)}`;
         next.edges.push({
-          id: `E_${pendingFromNodeId}_${targetNode.id}_${Date.now().toString().slice(-3)}`,
+          id: newEdgeId,
           from: pendingFromNodeId,
           to: targetNode.id,
-          lengthM: lenM,
+          lengthM: curve ? Math.round(lenM * 1.12) : lenM,
           bidirectional: true,
           maxCode: 'F',
           speedLimitMps: activeTool === 'SERVICE_ROAD' ? 9 : 12,
           isServiceRoad: activeTool === 'SERVICE_ROAD',
+          ...(curve ? { curve } : {}),
         });
         setPendingFromNodeId(null);
-        commitAirport(next, `Connected ${fromNode?.label ?? pendingFromNodeId} ↔ ${targetNode.label}.`);
+        setSelectedEdgeId(newEdgeId);
+        commitAirport(
+          next,
+          curve
+            ? `Created curved taxiway ${fromNode?.label ?? pendingFromNodeId} ↷ ${targetNode.label}. Drag the amber handle to adjust bend.`
+            : `Connected ${fromNode?.label ?? pendingFromNodeId} ↔ ${targetNode.label}.`,
+        );
       }
       return;
     }
@@ -415,6 +621,19 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
     if (activeTool === 'TAXI_INT' || activeTool === 'HOLD_POINT') {
       const next = cloneAirport(airport);
       const isHold = activeTool === 'HOLD_POINT';
+      if (rwySnap) {
+        const attached = splitRunwayAndAttach(next, rwySnap, isHold ? 'HOLD_POINT' : 'RWY_EXIT');
+        if (attached) {
+          commitAirport(
+            next,
+            isHold
+              ? `Attached Holding Point ${attached.label} directly to Runway ${rwySnap.runwayId}.`
+              : `Split Runway ${rwySnap.runwayId} and added exit node ${attached.label}.`,
+          );
+          setSelectedNodeId(attached.id);
+          return;
+        }
+      }
       const idx = next.nodes.filter((n) => n.kind === (isHold ? 'HOLD_POINT' : 'TAXI_INT')).length + 1;
       const newNode: AirfieldNode = {
         id: `${isHold ? 'HP' : 'TWY'}_CUSTOM_${idx}_${Date.now().toString().slice(-3)}`,
@@ -546,23 +765,59 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const rawWx = (((e.clientX - rect.left) / rect.width) * 2400 - pan.x) / zoom;
+    const rawWy = (((e.clientY - rect.top) / rect.height) * 1300 - pan.y) / zoom;
+    setCursorWorld({ x: rawWx, y: rawWy });
+
+    if (draggingCurveEdgeId) {
+      setAirport((cur) => ({
+        ...cur,
+        edges: cur.edges.map((ed) =>
+          ed.id === draggingCurveEdgeId
+            ? { ...ed, curve: { cx: Math.round(rawWx), cy: Math.round(rawWy) } }
+            : ed,
+        ),
+      }));
+      return;
+    }
+
     if (draggingNodeId) {
       const { x, y } = toWorldCoords(e.clientX, e.clientY);
       setAirport((cur) => ({
         ...cur,
         nodes: cur.nodes.map((n) => (n.id === draggingNodeId ? { ...n, x, y } : n)),
       }));
-    } else if (isPanning && panStartRef.current) {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const rect = svg.getBoundingClientRect();
-      const dx = ((e.clientX - panStartRef.current.mx) / rect.width) * 2400;
-      const dy = ((e.clientY - panStartRef.current.my) / rect.height) * 1300;
+      return;
+    }
+
+    if (isPanning && panStartRef.current) {
+      const dxPx = e.clientX - panStartRef.current.mx;
+      const dyPx = e.clientY - panStartRef.current.my;
+      if (Math.hypot(dxPx, dyPx) > 4) {
+        panMovedRef.current = true;
+      }
+      const dx = (dxPx / rect.width) * 2400;
+      const dy = (dyPx / rect.height) * 1300;
       setView((prev) => ({
         ...prev,
         panX: panStartRef.current!.px + dx,
         panY: panStartRef.current!.py + dy,
       }));
+      return;
+    }
+
+    if (
+      activeTool === 'HOLD_POINT' ||
+      activeTool === 'TAXI_STRAIGHT' ||
+      activeTool === 'TAXI_CURVE' ||
+      activeTool === 'TAXI_INT'
+    ) {
+      setHoverRwySnap(findNearestRunwayAttachment(rawWx, rawWy));
+    } else if (hoverRwySnap) {
+      setHoverRwySnap(null);
     }
   };
 
@@ -622,10 +877,10 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#262B36] pb-3">
         <div>
           <h2 className="text-lg font-semibold text-[#F3F4F6]">
-            Modular Airport Builder & AI Copilot
+            Modular Airport Builder & Gemini Copilot
           </h2>
           <p className="text-xs text-[#9CA3AF] mt-0.5">
-            Snap-to-grid directed airfield graph designer. Press <kbd className="px-1 py-0.5 bg-[#161920] border border-[#262B36] rounded font-mono text-[10px]">R</kbd> to rotate pieces.
+            Drag empty canvas to pan · Scroll to zoom · Press <kbd className="px-1 py-0.5 bg-[#161920] border border-[#262B36] rounded font-mono text-[10px]">R</kbd> to rotate / flip curve · Click directly on runways for exits or holding points.
           </p>
         </div>
 
@@ -853,53 +1108,167 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
               onClick={handleCanvasClick}
               onMouseMove={handleMouseMove}
               onMouseDown={(e) => {
-                if (e.button === 1 || (e.shiftKey && e.button === 0)) {
+                const startPan =
+                  e.button === 1 ||
+                  activeTool === 'PAN' ||
+                  spaceDown ||
+                  (e.shiftKey && e.button === 0) ||
+                  (activeTool === 'SELECT' && e.button === 0);
+                if (startPan) {
+                  panMovedRef.current = false;
                   setIsPanning(true);
                   panStartRef.current = { mx: e.clientX, my: e.clientY, px: pan.x, py: pan.y };
                 }
               }}
               onMouseUp={() => {
                 setDraggingNodeId(null);
+                setDraggingCurveEdgeId(null);
                 setIsPanning(false);
               }}
-              className="w-full h-[500px] block cursor-crosshair select-none"
+              onMouseLeave={() => {
+                setDraggingNodeId(null);
+                setDraggingCurveEdgeId(null);
+                setIsPanning(false);
+                setCursorWorld(null);
+                setHoverRwySnap(null);
+              }}
+              className={`w-full h-[520px] block select-none ${
+                isPanning
+                  ? 'cursor-grabbing'
+                  : activeTool === 'PAN' || spaceDown
+                    ? 'cursor-grab'
+                    : activeTool === 'SELECT'
+                      ? 'cursor-default'
+                      : 'cursor-crosshair'
+              }`}
             >
               <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
                 {/* Snap grid */}
                 {Array.from({ length: 24 }, (_, i) => (i + 1) * 100).map((gx) => (
-                  <line key={`gx_${gx}`} x1={gx} y1={0} x2={gx} y2={1300} stroke="#1D222C" strokeWidth={1} />
+                  <line key={`gx_${gx}`} x1={gx} y1={0} x2={gx} y2={1300} stroke="#191E28" strokeWidth={1} />
                 ))}
                 {Array.from({ length: 13 }, (_, i) => (i + 1) * 100).map((gy) => (
-                  <line key={`gy_${gy}`} x1={0} y1={gy} x2={2400} y2={gy} stroke="#1D222C" strokeWidth={1} />
+                  <line key={`gy_${gy}`} x1={0} y1={gy} x2={2400} y2={gy} stroke="#191E28" strokeWidth={1} />
                 ))}
 
-                {/* Terminals */}
+                {/* 1. Aprons */}
+                {(airport.aprons ?? []).map((ap) => (
+                  <polygon
+                    key={ap.id}
+                    points={ap.points.map((p) => `${p[0]},${p[1]}`).join(' ')}
+                    fill="#181C24"
+                    stroke="#28303E"
+                    strokeWidth={1.5}
+                  />
+                ))}
+
+                {/* 2. Dedicated Ground Service Roads */}
+                {airport.edges
+                  .filter((ed) => ed.isServiceRoad)
+                  .map((ed) => {
+                    const a = nodeMap.get(ed.from);
+                    const b = nodeMap.get(ed.to);
+                    if (!a || !b) return null;
+                    const isSel = selectedEdgeId === ed.id;
+                    return (
+                      <g
+                        key={ed.id}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (activeTool === 'ERASER') {
+                            const next = cloneAirport(airport);
+                            next.edges = next.edges.filter((x) => x.id !== ed.id);
+                            commitAirport(next, `Removed service road ${ed.id}.`);
+                          } else {
+                            setSelectedEdgeId(ed.id);
+                          }
+                        }}
+                      >
+                        <path
+                          d={edgePathD(a, b, ed)}
+                          fill="none"
+                          stroke={isSel ? '#38BDF8' : '#26303D'}
+                          strokeWidth={7}
+                          strokeLinecap="round"
+                        />
+                        <path
+                          d={edgePathD(a, b, ed)}
+                          fill="none"
+                          stroke="#94A3B8"
+                          strokeOpacity={0.45}
+                          strokeWidth={1}
+                          strokeDasharray="6 6"
+                        />
+                      </g>
+                    );
+                  })}
+
+                {/* 3. Architectural Multi-Part Terminals */}
                 {(airport.terminals ?? []).map((t) =>
-                  t.shape === 'CIRCLE' ? (
+                  t.architecturalParts && t.architecturalParts.length > 0 ? (
+                    <g key={t.id}>
+                      {t.architecturalParts.map((part, idx) => (
+                        <polygon
+                          key={`${t.id}_${idx}`}
+                          points={part.polygonXy.map((p) => `${p[0]},${p[1]}`).join(' ')}
+                          fill={part.kind === 'BRIDGE' ? '#212936' : part.kind === 'SATELLITE' ? '#242D3C' : '#1E2532'}
+                          stroke={t.schengen === false ? '#6366F1' : '#3B82F6'}
+                          strokeOpacity={0.55}
+                          strokeWidth={1.6}
+                        />
+                      ))}
+                      <text
+                        x={t.x + t.width / 2}
+                        y={t.y + t.height / 2 + 4}
+                        textAnchor="middle"
+                        fill="#CBD5E1"
+                        fontSize={12}
+                        fontFamily="JetBrains Mono"
+                        fontWeight={600}
+                        pointerEvents="none"
+                      >
+                        {t.label}
+                      </text>
+                    </g>
+                  ) : t.shape === 'CIRCLE' ? (
                     <circle
                       key={t.id}
                       cx={t.x + t.width / 2}
                       cy={t.y + t.height / 2}
                       r={(t.width + t.height) / 4}
-                      fill="#1E232D"
-                      stroke="#384152"
+                      fill="#1E2532"
+                      stroke="#3B82F6"
+                      strokeOpacity={0.55}
                       strokeWidth={2}
                     />
                   ) : (
-                    <rect
-                      key={t.id}
-                      x={t.x}
-                      y={t.y}
-                      width={t.width}
-                      height={t.height}
-                      fill="#1E232D"
-                      stroke="#384152"
-                      strokeWidth={2}
-                    />
+                    <g key={t.id}>
+                      <rect
+                        x={t.x}
+                        y={t.y}
+                        width={t.width}
+                        height={t.height}
+                        fill="#1E2532"
+                        stroke="#3B82F6"
+                        strokeOpacity={0.55}
+                        strokeWidth={2}
+                      />
+                      <text
+                        x={t.x + t.width / 2}
+                        y={t.y + t.height / 2 + 4}
+                        textAnchor="middle"
+                        fill="#CBD5E1"
+                        fontSize={12}
+                        fontFamily="JetBrains Mono"
+                        pointerEvents="none"
+                      >
+                        {t.label}
+                      </text>
+                    </g>
                   ),
                 )}
 
-                {/* Runways */}
+                {/* 4. Runways (drawn BELOW taxiway connectors & exits so attachments stay clickable & visible) */}
                 {airport.runways.map((rwy) => {
                   const thr = nodeMap.get(rwy.thresholdNodeId);
                   const end = (rwy.endNodeId ? nodeMap.get(rwy.endNodeId) : undefined) ?? nodeMap.get(rwy.exitNodeIds[0] ?? rwy.thresholdNodeId);
@@ -907,92 +1276,212 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
                   const len = Math.max(80, Math.hypot(end.x - thr.x, end.y - thr.y));
                   const ang = (Math.atan2(end.y - thr.y, end.x - thr.x) * 180) / Math.PI;
                   const isSel = selectedRunwayId === rwy.id;
+                  const passThrough =
+                    activeTool === 'HOLD_POINT' ||
+                    activeTool === 'TAXI_STRAIGHT' ||
+                    activeTool === 'TAXI_CURVE' ||
+                    activeTool === 'TAXI_INT';
                   return (
                     <g
                       key={rwy.id}
                       transform={`translate(${thr.x}, ${thr.y}) rotate(${ang})`}
                       onClick={(ev) => {
+                        if (passThrough) return;
                         ev.stopPropagation();
                         setSelectedRunwayId(rwy.id);
                       }}
                     >
                       <rect
-                        x={0}
+                        x={-8}
                         y={-22}
-                        width={len}
+                        width={len + 16}
                         height={44}
                         fill="#2A313F"
-                        stroke={isSel ? '#38BDF8' : '#475569'}
+                        stroke={isSel ? '#38BDF8' : '#4B5563'}
                         strokeWidth={isSel ? 3 : 1.5}
                       />
                       <line x1={12} y1={0} x2={len - 12} y2={0} stroke="#E5E7EB" strokeDasharray="18 14" strokeWidth={2} />
-                      <text x={18} y={6} fill="#F3F4F6" fontSize={18} fontFamily="JetBrains Mono" fontWeight={700}>
+                      <text x={20} y={6} fill="#F3F4F6" fontSize={16} fontFamily="JetBrains Mono" fontWeight={700} pointerEvents="none">
                         {rwy.id}
                       </text>
                     </g>
                   );
                 })}
 
-                {/* Edges */}
-                {airport.edges.map((ed) => {
-                  const a = nodeMap.get(ed.from);
-                  const b = nodeMap.get(ed.to);
-                  if (!a || !b) return null;
-                  const isAir = a.kind.startsWith('AIR_') || b.kind.startsWith('AIR_');
-                  const isSel = selectedEdgeId === ed.id;
-                  return (
-                    <g
-                      key={ed.id}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        if (activeTool === 'ERASER') {
-                          const next = cloneAirport(airport);
-                          next.edges = next.edges.filter((x) => x.id !== ed.id);
-                          commitAirport(next, `Removed edge ${ed.id}.`);
-                        } else {
-                          setSelectedEdgeId(ed.id);
-                        }
-                      }}
-                    >
-                      <line
-                        x1={a.x}
-                        y1={a.y}
-                        x2={b.x}
-                        y2={b.y}
-                        stroke={isAir ? '#1F2937' : ed.isServiceRoad ? '#B45309' : isSel ? '#38BDF8' : '#232936'}
-                        strokeWidth={isAir ? 2 : ed.isServiceRoad ? 4 : 18}
-                        strokeDasharray={isAir || ed.isServiceRoad ? '8 8' : undefined}
-                      />
-                      {!isAir && !ed.isServiceRoad && (
-                        <line
-                          x1={a.x}
-                          y1={a.y}
-                          x2={b.x}
-                          y2={b.y}
-                          stroke={ed.isRunwayCrossing ? '#D97706' : '#B45309'}
-                          strokeWidth={2}
+                {/* 5. Aircraft Taxiways (Stand lead-ins subtle, main taxiways bold + true Bezier curves) */}
+                {airport.edges
+                  .filter((ed) => !ed.isServiceRoad)
+                  .sort((x, y) => {
+                    const xa = nodeMap.get(x.from);
+                    const xb = nodeMap.get(x.to);
+                    const ya = nodeMap.get(y.from);
+                    const yb = nodeMap.get(y.to);
+                    const xStand = xa?.kind === 'GATE' || xa?.kind === 'REMOTE_STAND' || xb?.kind === 'GATE' || xb?.kind === 'REMOTE_STAND' ? 0 : 1;
+                    const yStand = ya?.kind === 'GATE' || ya?.kind === 'REMOTE_STAND' || yb?.kind === 'GATE' || yb?.kind === 'REMOTE_STAND' ? 0 : 1;
+                    return xStand - yStand;
+                  })
+                  .map((ed) => {
+                    const a = nodeMap.get(ed.from);
+                    const b = nodeMap.get(ed.to);
+                    if (!a || !b) return null;
+                    const isAir = a.kind.startsWith('AIR_') || b.kind.startsWith('AIR_');
+                    const isStandLead =
+                      a.kind === 'GATE' ||
+                      a.kind === 'REMOTE_STAND' ||
+                      b.kind === 'GATE' ||
+                      b.kind === 'REMOTE_STAND';
+                    const isSel = selectedEdgeId === ed.id;
+                    const d = edgePathD(a, b, ed);
+                    return (
+                      <g
+                        key={ed.id}
+                        onClick={(ev) => {
+                          if (
+                            activeTool === 'HOLD_POINT' ||
+                            activeTool === 'TAXI_STRAIGHT' ||
+                            activeTool === 'TAXI_CURVE' ||
+                            activeTool === 'TAXI_INT'
+                          ) {
+                            return;
+                          }
+                          ev.stopPropagation();
+                          if (activeTool === 'ERASER') {
+                            const next = cloneAirport(airport);
+                            next.edges = next.edges.filter((x) => x.id !== ed.id);
+                            commitAirport(next, `Removed edge ${ed.id}.`);
+                          } else {
+                            setSelectedEdgeId(ed.id);
+                          }
+                        }}
+                      >
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke={isAir ? '#1F2937' : isSel ? '#38BDF8' : isStandLead ? '#1F2633' : '#262E3D'}
+                          strokeWidth={isAir ? 2 : isStandLead ? 4.5 : 13}
+                          strokeOpacity={isStandLead ? 0.65 : 1}
+                          strokeLinecap="round"
+                          strokeDasharray={isAir ? '8 8' : undefined}
                         />
-                      )}
+                        {!isAir && (
+                          <path
+                            d={d}
+                            fill="none"
+                            stroke={
+                              ed.isRunwayCrossing
+                                ? '#D97706'
+                                : ed.curve
+                                  ? '#EAB308'
+                                  : isStandLead
+                                    ? 'rgba(202, 138, 4, 0.25)'
+                                    : '#A16207'
+                            }
+                            strokeWidth={isStandLead ? 0.9 : 1.5}
+                            strokeLinecap="round"
+                          />
+                        )}
+                      </g>
+                    );
+                  })}
+
+                {/* Live Curve / Straight Preview */}
+                {pendingFromNodeId && cursorWorld && (() => {
+                  const fromN = nodeMap.get(pendingFromNodeId);
+                  if (!fromN) return null;
+                  const tx = hoverRwySnap ? hoverRwySnap.x : cursorWorld.x;
+                  const ty = hoverRwySnap ? hoverRwySnap.y : cursorWorld.y;
+                  const previewD =
+                    activeTool === 'TAXI_CURVE'
+                      ? (() => {
+                          const c = computeCurveControlPoint(fromN.x, fromN.y, tx, ty, curveSign);
+                          return `M ${fromN.x} ${fromN.y} Q ${c.cx} ${c.cy} ${tx} ${ty}`;
+                        })()
+                      : `M ${fromN.x} ${fromN.y} L ${tx} ${ty}`;
+                  return (
+                    <path
+                      d={previewD}
+                      fill="none"
+                      stroke="#38BDF8"
+                      strokeWidth={3}
+                      strokeDasharray="10 6"
+                      pointerEvents="none"
+                    />
+                  );
+                })()}
+
+                {/* Runway Snap Attachment Indicator */}
+                {hoverRwySnap && (
+                  <g pointerEvents="none">
+                    <circle cx={hoverRwySnap.x} cy={hoverRwySnap.y} r={14} fill="#38BDF8" fillOpacity={0.2} stroke="#38BDF8" strokeWidth={2.5} />
+                    <circle cx={hoverRwySnap.x} cy={hoverRwySnap.y} r={5} fill="#FBBF24" />
+                    <text
+                      x={hoverRwySnap.x}
+                      y={hoverRwySnap.y - 20}
+                      textAnchor="middle"
+                      fill="#93C5FD"
+                      fontSize={12}
+                      fontFamily="JetBrains Mono"
+                      fontWeight={700}
+                    >
+                      {activeTool === 'HOLD_POINT' ? `Attach HP → ${hoverRwySnap.runwayId}` : `Attach Exit → ${hoverRwySnap.runwayId}`}
+                    </text>
+                  </g>
+                )}
+
+                {/* Draggable Bezier Curve Control Point Handle */}
+                {selectedEdge?.curve && (() => {
+                  const a = nodeMap.get(selectedEdge.from);
+                  const b = nodeMap.get(selectedEdge.to);
+                  if (!a || !b) return null;
+                  return (
+                    <g>
+                      <line x1={a.x} y1={a.y} x2={selectedEdge.curve.cx} y2={selectedEdge.curve.cy} stroke="#FBBF24" strokeDasharray="5 5" strokeWidth={1.2} />
+                      <line x1={b.x} y1={b.y} x2={selectedEdge.curve.cx} y2={selectedEdge.curve.cy} stroke="#FBBF24" strokeDasharray="5 5" strokeWidth={1.2} />
+                      <circle
+                        cx={selectedEdge.curve.cx}
+                        cy={selectedEdge.curve.cy}
+                        r={10}
+                        fill="#F59E0B"
+                        stroke="#0F1115"
+                        strokeWidth={2.5}
+                        className="cursor-move"
+                        onMouseDown={(ev) => {
+                          ev.stopPropagation();
+                          setDraggingCurveEdgeId(selectedEdge.id);
+                        }}
+                      />
                     </g>
                   );
-                })}
+                })()}
 
-                {/* Nodes */}
+                {/* 6. Nodes (adaptive labels so 79-84 stands stay legible) */}
                 {airport.nodes.map((n) => {
                   const isOrphan = orphanSet.has(n.id);
                   const isSel = selectedNodeId === n.id || pendingFromNodeId === n.id;
+                  const isStand = n.kind === 'GATE' || n.kind === 'REMOTE_STAND';
+                  const isSvc = n.kind === 'SERVICE_NODE';
                   const fill =
                     n.kind === 'GATE'
-                      ? '#2563EB'
+                      ? '#3B82F6'
                       : n.kind === 'REMOTE_STAND'
-                      ? '#8B5CF6'
-                      : n.kind === 'HOLD_POINT'
-                      ? '#D97706'
-                      : n.kind.startsWith('RWY_')
-                      ? '#10B981'
-                      : n.kind.startsWith('AIR_')
-                      ? '#38BDF8'
-                      : '#64748B';
+                        ? '#8B5CF6'
+                        : n.kind === 'HOLD_POINT'
+                          ? '#F59E0B'
+                          : n.kind.startsWith('RWY_')
+                            ? '#10B981'
+                            : n.kind.startsWith('AIR_')
+                              ? '#38BDF8'
+                              : isSvc
+                                ? '#64748B'
+                                : '#94A3B8';
+                  const showLabel =
+                    isSel ||
+                    isOrphan ||
+                    n.kind === 'HOLD_POINT' ||
+                    n.kind === 'RWY_ENTRY' ||
+                    n.kind.startsWith('AIR_') ||
+                    (!isStand && !isSvc) ||
+                    zoom >= 1.55;
                   return (
                     <g
                       key={n.id}
@@ -1006,26 +1495,42 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
                       className="cursor-pointer"
                     >
                       {isOrphan && (
-                        <circle cx={n.x} cy={n.y} r={18} fill="none" stroke="#EF4444" strokeWidth={2.5} />
+                        <circle cx={n.x} cy={n.y} r={16} fill="none" stroke="#EF4444" strokeWidth={2.5} />
                       )}
-                      <circle
-                        cx={n.x}
-                        cy={n.y}
-                        r={isSel ? 11 : 8}
-                        fill={fill}
-                        stroke={isSel ? '#F3F4F6' : '#0F1115'}
-                        strokeWidth={2}
-                      />
-                      <text
-                        x={n.x}
-                        y={n.y - 14}
-                        textAnchor="middle"
-                        fill="#D1D5DB"
-                        fontSize={13}
-                        fontFamily="JetBrains Mono"
-                      >
-                        {n.label}
-                      </text>
+                      {isStand ? (
+                        <rect
+                          x={n.x - 5}
+                          y={n.y - 5}
+                          width={10}
+                          height={10}
+                          rx={2}
+                          fill={fill}
+                          stroke={isSel ? '#F8FAFC' : '#0F1115'}
+                          strokeWidth={isSel ? 2.5 : 1.5}
+                        />
+                      ) : (
+                        <circle
+                          cx={n.x}
+                          cy={n.y}
+                          r={isSel ? 10 : isSvc ? 4.5 : 7}
+                          fill={fill}
+                          stroke={isSel ? '#F8FAFC' : '#0F1115'}
+                          strokeWidth={isSel ? 2.5 : 1.8}
+                        />
+                      )}
+                      {showLabel && (
+                        <text
+                          x={n.x}
+                          y={n.y - 12}
+                          textAnchor="middle"
+                          fill="#D1D5DB"
+                          fontSize={isStand ? 10 : 12}
+                          fontFamily="JetBrains Mono"
+                          pointerEvents="none"
+                        >
+                          {n.label}
+                        </text>
+                      )}
                     </g>
                   );
                 })}
@@ -1057,17 +1562,19 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
                   : 'border-transparent text-[#9CA3AF] hover:text-[#F3F4F6]'
               }`}
             >
-              AI Builder Chat
+              Gemini Chatbot
             </button>
           </div>
 
           {rightTab === 'ai' ? (
-            <AiBuilderChat
-              currentAirport={airport}
-              onApplyAirport={(generated, summary) =>
-                commitAirport(generated, summary || `Applied AI layout for ${generated.name}.`)
-              }
-            />
+            <div className="h-[560px]">
+              <AiBuilderChat
+                currentAirport={airport}
+                onApplyAirport={(generated, summary) =>
+                  commitAirport(generated, summary || `Applied Gemini layout for ${generated.name}.`)
+                }
+              />
+            </div>
           ) : (
             <div className="p-3.5 space-y-4 text-xs max-h-[560px] overflow-y-auto">
               {/* Starter Template */}
@@ -1276,6 +1783,30 @@ export const AirportBuilderView: React.FC<AirportBuilderViewProps> = ({
                       Two-Way
                     </label>
                   </div>
+                  {!selectedEdge.isServiceRoad && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = cloneAirport(airport);
+                        const ed = next.edges.find((x) => x.id === selectedEdge.id);
+                        if (!ed) return;
+                        if (ed.curve) {
+                          delete ed.curve;
+                          commitAirport(next, 'Converted taxiway link to straight segment.');
+                        } else {
+                          const a = next.nodes.find((n) => n.id === ed.from);
+                          const b = next.nodes.find((n) => n.id === ed.to);
+                          if (a && b) {
+                            ed.curve = computeCurveControlPoint(a.x, a.y, b.x, b.y, 1);
+                            commitAirport(next, 'Converted taxiway to curved Bezier arc. Drag amber handle to tune.');
+                          }
+                        }
+                      }}
+                      className="w-full py-1.5 rounded border border-[#262B36] bg-[#0F1115] hover:border-[#F59E0B] text-[#FCD34D] text-[11px] font-medium transition-colors"
+                    >
+                      {selectedEdge.curve ? 'Straighten Segment' : 'Convert to Bezier Curve'}
+                    </button>
+                  )}
                 </div>
               )}
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .airports import shortest_taxi_path
+from .airports import dijkstra_distances
 from .ml_predictor import (
     analytic_taxi_congestion_estimate,
     get_ml_congestion_model,
@@ -26,14 +26,17 @@ def _intervals_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bo
 
 def _build_taxi_matrix(airport: Dict[str, Any]) -> Dict[str, int]:
     matrix: Dict[str, int] = {}
-    for stand in airport.get("stands", []):
-        for rwy in airport.get("runways", []):
-            p_out = shortest_taxi_path(airport, stand["nodeId"], rwy["holdingPointNodeId"], "C")
-            matrix[f"{stand['id']}->{rwy['id']}"] = p_out["travelSec"] if p_out else 320
-            exits = rwy.get("exitNodeIds") or []
-            exit_node = exits[0] if exits else rwy["thresholdNodeId"]
-            p_in = shortest_taxi_path(airport, exit_node, stand["nodeId"], "C")
-            matrix[f"{rwy['id']}->{stand['id']}"] = p_in["travelSec"] if p_in else 260
+    stands = airport.get("stands", [])
+    for rwy in airport.get("runways", []):
+        out_dists = dijkstra_distances(airport, rwy["holdingPointNodeId"], "C", reverse=True)
+        exits = rwy.get("exitNodeIds") or []
+        exit_node = exits[0] if exits else rwy["thresholdNodeId"]
+        in_dists = dijkstra_distances(airport, exit_node, "C", reverse=False)
+        for stand in stands:
+            sid = stand["id"]
+            nid = stand["nodeId"]
+            matrix[f"{sid}->{rwy['id']}"] = int(out_dists.get(nid, 320))
+            matrix[f"{rwy['id']}->{sid}"] = int(in_dists.get(nid, 260))
     return matrix
 
 

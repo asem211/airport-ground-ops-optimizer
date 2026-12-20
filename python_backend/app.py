@@ -47,6 +47,11 @@ from .simulation import (
     get_live_world_snapshot,
     run_simulation,
 )
+from .skylink import (
+    build_comparison_report,
+    fetch_skylink_irl_schedule,
+    is_skylink_configured,
+)
 from .validator import validate_plan
 
 MAX_BODY_BYTES = 14 * 1024 * 1024
@@ -70,6 +75,7 @@ def _dispatch_get(path: str) -> Tuple[int, Dict[str, Any]]:
             "ok": True,
             "backend": "python",
             "aiConfigured": is_ai_configured(),
+            "skylinkConfigured": is_skylink_configured(),
             "aircraftCount": len(AIRCRAFT_SPECS),
             "airportCount": len(AIRPORT_PRESETS),
         }
@@ -152,11 +158,48 @@ def _dispatch_post(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         sample = generate_sample_irl_sequence(apt)
         closed = str(body.get("closedRunwayId") or "")
         comparison = run_irl_comparison(sample["flights"], apt, closed)
+        meta = {"source": "sample_irl", "airportCode": apt.get("icao") or apt.get("iata"), "simulatedCount": len(sample["flights"])}
+        report = build_comparison_report(comparison, apt, meta=meta, source_flights=sample["flights"])
         return {
             "csvSample": sample["csvSample"],
             "flights": sample["flights"],
             "comparison": comparison,
+            "report": report,
+            "meta": meta,
         }
+
+    if path == "/api/irl/skylink":
+        apt = _resolve_airport(body)
+        closed = str(body.get("closedRunwayId") or "")
+        date_str = str(body.get("date") or "") or None
+        raw_max = body.get("maxFlights")
+        try:
+            max_flights = int(raw_max) if raw_max is not None else 36
+        except (TypeError, ValueError) as exc:
+            raise ValueError("maxFlights must be an integer between 5 and 80.") from exc
+        fetched = fetch_skylink_irl_schedule(apt, date_str=date_str, max_flights=max_flights)
+        comparison = run_irl_comparison(fetched["flights"], apt, closed)
+        report = build_comparison_report(
+            comparison,
+            apt,
+            meta=fetched["meta"],
+            source_flights=fetched["flights"],
+        )
+        return {
+            "meta": fetched["meta"],
+            "flights": fetched["flights"],
+            "comparison": comparison,
+            "report": report,
+        }
+
+    if path == "/api/irl/report":
+        apt = _resolve_airport(body)
+        comparison = body.get("comparison")
+        if not isinstance(comparison, dict) or not comparison.get("irlSim") or not comparison.get("optSim"):
+            raise ValueError("Missing valid comparison object to build report.")
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else None
+        src_flights = body.get("sourceFlights") if isinstance(body.get("sourceFlights"), list) else None
+        return {"report": build_comparison_report(comparison, apt, meta=meta, source_flights=src_flights)}
 
     if path == "/api/irl/compare":
         apt = _resolve_airport(body)
@@ -175,9 +218,12 @@ def _dispatch_post(path: str, body: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError("Provide flights or rawText (CSV/JSON) for IRL comparison.")
         if not flights:
             raise ValueError("No valid flight rows detected. Verify column mappings or file format.")
-        return {"comparison": run_irl_comparison(flights, apt, closed)}
+        comparison = run_irl_comparison(flights, apt, closed)
+        meta = {"source": "custom_upload", "airportCode": apt.get("icao") or apt.get("iata"), "simulatedCount": len(flights)}
+        report = build_comparison_report(comparison, apt, meta=meta, source_flights=flights)
+        return {"comparison": comparison, "report": report, "meta": meta}
 
-    if path == "/api/ai/builder":
+    if path in ("/api/ai/builder", "/api/ai/chat"):
         return handle_ai_builder_request(body)
 
     raise KeyError(path)
@@ -249,8 +295,17 @@ class AeroTurnRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
         except RuntimeError as exc:
-            status = 503 if "GEMINI_API_KEY" in str(exc) else 502
-            self._send_json(status, {"error": str(exc)})
+            msg = str(exc)
+            low = msg.lower()
+            if "is not configured" in low:
+                status = 503
+            elif "quota" in low or "rate limit" in low:
+                status = 429
+            elif "rejected" in low:
+                status = 403
+            else:
+                status = 502
+            self._send_json(status, {"error": msg})
         except KeyError as exc:
             self._send_json(404, {"error": f"Unknown POST endpoint: {str(exc.args[0])}"})
         except Exception:
@@ -279,8 +334,17 @@ if _HAS_FASTAPI:
 
     @app.exception_handler(RuntimeError)
     async def runtime_error_handler(_: Request, exc: RuntimeError) -> JSONResponse:
-        status = 503 if "GEMINI_API_KEY" in str(exc) else 502
-        return JSONResponse(status_code=status, content={"error": str(exc)})
+        msg = str(exc)
+        low = msg.lower()
+        if "is not configured" in low:
+            status = 503
+        elif "quota" in low or "rate limit" in low:
+            status = 429
+        elif "rejected" in low:
+            status = 403
+        else:
+            status = 502
+        return JSONResponse(status_code=status, content={"error": msg})
 
     @app.exception_handler(KeyError)
     async def unknown_post_handler(_: Request, exc: KeyError) -> JSONResponse:

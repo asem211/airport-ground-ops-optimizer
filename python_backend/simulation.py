@@ -4,7 +4,7 @@ import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .airports import EDDM_AIRPORT
+from .airports import EDDM_AIRPORT, shortest_taxi_path
 from .gate_solver import solve_gate_assignments
 from .ml_predictor import get_ml_congestion_model
 from .models import (
@@ -487,10 +487,124 @@ def _build_flight_samples(
     return samples
 
 
+def _terminal_center_xy(term: Dict[str, Any]) -> Tuple[float, float]:
+    poly = term.get("polygonXy") or []
+    if poly:
+        sx = sum(p[0] for p in poly) / len(poly)
+        sy = sum(p[1] for p in poly) / len(poly)
+        return sx, sy
+    return float(term.get("x", 0.0)) + float(term.get("width", 0.0)) / 2.0, float(term.get("y", 0.0)) + float(term.get("height", 0.0)) / 2.0
+
+
+def _compute_terminal_metrics(
+    airport: Dict[str, Any],
+    planned_flights: List[Dict[str, Any]],
+    sim_start_sec: int,
+    sim_end_sec: int,
+) -> List[Dict[str, Any]]:
+    terminals = airport.get("terminals", [])
+    stands = airport.get("stands", [])
+    node_map = {n["id"]: n for n in airport.get("nodes", [])}
+    anchor = airport.get("geoAnchor") or {}
+    scale = float(anchor.get("scaleMetersPerUnit") or 2.35)
+
+    # Map each stand to its owning terminal building (exact prefix match or nearest centroid)
+    term_stands: Dict[str, List[Dict[str, Any]]] = {t["id"]: [] for t in terminals}
+    for st in stands:
+        st_term = str(st.get("terminal") or "")
+        if st_term == "REMOTE" and st.get("kind") == "REMOTE":
+            continue
+        matched_ids = [
+            t["id"]
+            for t in terminals
+            if t["id"] == st_term or (st_term and t["id"].startswith(f"{st_term}_"))
+        ]
+        if len(matched_ids) == 1:
+            term_stands[matched_ids[0]].append(st)
+        elif terminals:
+            # Split halls (e.g. LFPG T2_AB / T2_EFG) or custom airports -> nearest building centroid
+            pool = [t for t in terminals if t["id"] in matched_ids] if matched_ids else terminals
+            sn = node_map.get(st.get("nodeId", ""))
+            sx, sy = (float(sn["x"]), float(sn["y"])) if sn else (0.0, 0.0)
+            nearest = min(
+                pool,
+                key=lambda t: (sx - _terminal_center_xy(t)[0]) ** 2 + (sy - _terminal_center_xy(t)[1]) ** 2,
+            )
+            term_stands[nearest["id"]].append(st)
+
+    span = max(1, sim_end_sec - sim_start_sec)
+    buckets = 24
+    bucket_times = [int(round(sim_start_sec + (span * i) / max(1, buckets - 1))) for i in range(buckets)]
+
+    results: List[Dict[str, Any]] = []
+    for t in terminals:
+        tid = t["id"]
+        assigned_stands = term_stands.get(tid, [])
+        stand_id_set = {s["id"] for s in assigned_stands}
+        cap = len(assigned_stands)
+        t_flights = [f for f in planned_flights if f["standId"] in stand_id_set]
+
+        # Footprint area in m² (approximate from architectural parts or bounding box)
+        parts = t.get("architecturalParts") or []
+        area_units = 0.0
+        if parts:
+            for pt in parts:
+                poly = pt.get("polygonXy") or []
+                if len(poly) >= 3:
+                    acc = 0.0
+                    for i in range(len(poly)):
+                        x1, y1 = poly[i]
+                        x2, y2 = poly[(i + 1) % len(poly)]
+                        acc += x1 * y2 - x2 * y1
+                    area_units += abs(acc) * 0.5
+        else:
+            area_units = float(t.get("width", 100.0)) * float(t.get("height", 60.0))
+        footprint_m2 = int(round(area_units * scale * scale))
+
+        total_occ_sec = sum(max(0, int(f["standEndSec"]) - int(f["standStartSec"])) for f in t_flights)
+        avg_dwell_min = round((total_occ_sec / 60.0) / max(1, len(t_flights)), 1) if t_flights else 0.0
+        avg_util_pct = round(min(100.0, (total_occ_sec / max(1, cap * span)) * 100.0), 1) if cap > 0 else 0.0
+
+        timeline_pct: List[float] = []
+        peak_occ = 0
+        for bt in bucket_times:
+            occ = sum(1 for f in t_flights if f["standStartSec"] <= bt <= f["standEndSec"])
+            if occ > peak_occ:
+                peak_occ = occ
+            pct = round(min(100.0, (occ / cap) * 100.0), 1) if cap > 0 else 0.0
+            timeline_pct.append(pct)
+        peak_util_pct = round(min(100.0, (peak_occ / cap) * 100.0), 1) if cap > 0 else 0.0
+
+        results.append(
+            {
+                "terminalId": tid,
+                "label": t.get("label", tid),
+                "schengen": bool(t.get("schengen", True)),
+                "shape": t.get("shape", "RECT"),
+                "partsCount": max(1, len(parts)),
+                "standIds": [s["id"] for s in assigned_stands],
+                "contactCount": sum(1 for s in assigned_stands if s.get("kind") == "CONTACT"),
+                "remoteCount": sum(1 for s in assigned_stands if s.get("kind") == "REMOTE"),
+                "footprintAreaM2": footprint_m2,
+                "totalFlights": len(t_flights),
+                "inboundCount": sum(1 for f in t_flights if f["aibtSec"] >= sim_start_sec),
+                "outboundCount": sum(1 for f in t_flights if f["aobtSec"] <= sim_end_sec),
+                "avgDwellMin": avg_dwell_min,
+                "peakOccupancy": peak_occ,
+                "peakUtilizationPct": peak_util_pct,
+                "avgUtilizationPct": avg_util_pct,
+                "timelineTimesSec": bucket_times,
+                "timelinePct": timeline_pct,
+            }
+        )
+    return results
+
+
 def _build_ground_vehicles(
     airport: Dict[str, Any],
     planned_flights: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Route ground service vehicles along dedicated service roads and enforce aircraft priority yielding."""
     anchor = airport.get("geoAnchor")
     nodes = airport.get("nodes", [])
     node_map = {n["id"]: n for n in nodes}
@@ -498,31 +612,123 @@ def _build_ground_vehicles(
     depot = node_map.get("SVC_DEPOT") or next((n for n in nodes if n["kind"] == "SERVICE_NODE"), nodes[0])
     d_lat, d_lon = _node_latlon(anchor, depot)
 
+    # Pre-index active taxiing/pushback aircraft samples for priority yield checks
+    ac_windows: List[Tuple[int, float, float, str]] = []
+    for pf in planned_flights:
+        cs = pf["callsign"]
+        for s in pf.get("samples", []):
+            if s.get("state") in ("TAXI_IN", "TAXI_OUT", "PUSHBACK", "LINEUP", "HOLDING"):
+                ac_windows.append((int(s["timeSec"]), float(s["x"]), float(s["y"]), cs))
+
+    has_service_roads = any(bool(e.get("isServiceRoad")) for e in airport.get("edges", []))
+    route_cache: Dict[Tuple[str, str], List[str]] = {}
+
+    def get_svc_path(src_id: str, dst_id: str) -> List[str]:
+        if not has_service_roads or src_id == dst_id:
+            return [src_id, dst_id] if src_id != dst_id else [src_id]
+        key = (src_id, dst_id)
+        if key not in route_cache:
+            res = shortest_taxi_path(airport, src_id, dst_id, "C", speed_override_mps=8.5, service_roads_only=True)
+            route_cache[key] = res["nodeIds"] if res and res.get("nodeIds") else [src_id, dst_id]
+        return route_cache[key]
+
+    def find_yield_conflict(t_sec: int, x: float, y: float) -> Optional[str]:
+        # Aircraft always have right-of-way over ground service vehicles within ~42 schematic units (~95m)
+        for at, ax, ay, cs in ac_windows:
+            if abs(at - t_sec) <= 18:
+                if (ax - x) ** 2 + (ay - y) ** 2 <= 42.0 * 42.0:
+                    return cs
+        return None
+
+    yield_events = 0
     vehicles: List[Dict[str, Any]] = []
 
-    def veh_pt(t: int, x: float, y: float, lat: float, lon: float, hdg: float, active: bool) -> Dict[str, Any]:
-        return {
+    def veh_pt(
+        t: int,
+        x: float,
+        y: float,
+        lat: float,
+        lon: float,
+        hdg: float,
+        active: bool,
+        yielding: bool = False,
+        yield_to: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        pt: Dict[str, Any] = {
             "timeSec": int(t),
             "x": round(x, 2),
             "y": round(y, 2),
             "lat": round(lat, 7),
             "lon": round(lon, 7),
-            "headingDeg": hdg,
+            "headingDeg": round(hdg, 1),
             "active": active,
         }
+        if yielding:
+            pt["yielding"] = True
+            if yield_to:
+                pt["yieldToCallsign"] = yield_to
+        return pt
+
+    def emit_route_leg(
+        samples: List[Dict[str, Any]],
+        node_ids: List[str],
+        start_t: int,
+        speed_mps: float,
+        active: bool,
+        lateral_offset_m: float = 0.0,
+    ) -> int:
+        nonlocal yield_events
+        t_cursor = start_t
+        for i, nid in enumerate(node_ids):
+            nd = node_map.get(nid, depot)
+            la, lo = _node_latlon(anchor, nd)
+            if lateral_offset_m:
+                la, lo = offset_latlon(la, lo, lateral_offset_m, 0.0)
+            px = float(nd["x"]) + (lateral_offset_m / 2.4)
+            py = float(nd["y"])
+            hdg = 0.0
+            if i + 1 < len(node_ids):
+                nxt = node_map.get(node_ids[i + 1], nd)
+                hdg = canvas_bearing_deg(nd["x"], nd["y"], nxt["x"], nxt["y"])
+            elif i > 0:
+                prv = node_map.get(node_ids[i - 1], nd)
+                hdg = canvas_bearing_deg(prv["x"], prv["y"], nd["x"], nd["y"])
+
+            if i > 0:
+                prv = node_map.get(node_ids[i - 1], nd)
+                p_la, p_lo = _node_latlon(anchor, prv)
+                dist_m = max(25.0, haversine_m(p_la, p_lo, la, lo))
+                dt = max(6, int(round(dist_m / max(4.0, speed_mps))))
+                t_cursor += dt
+
+            yield_cs = find_yield_conflict(t_cursor, px, py) if active and i > 0 and i < len(node_ids) - 1 else None
+            if yield_cs:
+                yield_events += 1
+                samples.append(veh_pt(t_cursor, px, py, la, lo, hdg, active, yielding=True, yield_to=yield_cs))
+                t_cursor += 16
+                samples.append(veh_pt(t_cursor, px, py, la, lo, hdg, active, yielding=True, yield_to=yield_cs))
+            else:
+                samples.append(veh_pt(t_cursor, px, py, la, lo, hdg, active))
+        return t_cursor
 
     for idx, pf in enumerate(planned_flights):
         stand_node_id = stand_map.get(pf["standId"], {}).get("nodeId", f"STAND_{pf['standId']}")
         stand_node = node_map.get(stand_node_id, depot)
         s_lat, s_lon = _node_latlon(anchor, stand_node)
-
-        tug_start = max(0, pf["aobtSec"] - 240)
-        tug_end = pf["aobtSec"] + 200
         is_tow = bool(pf["isRemote"])
 
-        lat1, lon1 = offset_latlon(s_lat, s_lon, -28.0, 32.0)
-        lat2, lon2 = offset_latlon(s_lat, s_lon, 0.0, 42.0)
-        lat3, lon3 = offset_latlon(s_lat, s_lon, 0.0, 110.0)
+        to_stand = get_svc_path(depot["id"], stand_node_id)
+        to_depot = list(reversed(to_stand))
+
+        # 1) Pushback / Tow Tug routed strictly on service roads
+        tug_samples: List[Dict[str, Any]] = []
+        tug_depart = max(0, pf["aobtSec"] - 280)
+        emit_route_leg(tug_samples, to_stand, tug_depart, 8.5, active=True)
+        pb_end_t = max(tug_samples[-1]["timeSec"] + 15, pf["aobtSec"])
+        lat2, lon2 = offset_latlon(s_lat, s_lon, 0.0, 26.0)
+        tug_samples.append(veh_pt(pb_end_t, stand_node["x"], stand_node["y"] - 10, lat2, lon2, 180.0, True))
+        emit_route_leg(tug_samples, to_depot, pb_end_t + 35, 8.5, active=True)
+        tug_samples.append(veh_pt(tug_samples[-1]["timeSec"] + 10, depot["x"], depot["y"], d_lat, d_lon, 270.0, False))
 
         vehicles.append(
             {
@@ -530,57 +736,56 @@ def _build_ground_vehicles(
                 "type": "TOW_TUG" if is_tow else "PUSHBACK_TUG",
                 "label": f"{'TOW' if is_tow else 'TUG'}-{idx + 1}",
                 "assignedFlightId": pf["flightId"],
-                "samples": [
-                    veh_pt(tug_start, depot["x"], depot["y"], d_lat, d_lon, 0.0, False),
-                    veh_pt(tug_start + 45, stand_node["x"] - 18, stand_node["y"] - 25, lat1, lon1, 90.0, True),
-                    veh_pt(pf["aobtSec"], stand_node["x"], stand_node["y"] - 30, lat2, lon2, 180.0, True),
-                    veh_pt(pf["aobtSec"] + 140, stand_node["x"], stand_node["y"] - 85, lat3, lon3, 180.0, True),
-                    veh_pt(tug_end, depot["x"], depot["y"], d_lat, d_lon, 270.0, False),
-                ],
+                "serviceRoadRouted": has_service_roads,
+                "samples": tug_samples,
             }
         )
 
+        # 2) Fuel Truck routed on service roads
         fuel_in = pf["standStartSec"] + 120
         fuel_out = min(pf["standEndSec"] - 180, fuel_in + 900)
         if fuel_out > fuel_in + 60:
-            df_lat, df_lon = offset_latlon(d_lat, d_lon, 40.0, 0.0)
-            sf_lat, sf_lon = offset_latlon(s_lat, s_lon, 35.0, -18.0)
+            fuel_samples: List[Dict[str, Any]] = []
+            emit_route_leg(fuel_samples, to_stand, max(0, fuel_in - 160), 7.5, active=True, lateral_offset_m=8.0)
+            sf_lat, sf_lon = offset_latlon(s_lat, s_lon, 18.0, -10.0)
+            hold_start = max(fuel_samples[-1]["timeSec"] + 5, fuel_in)
+            hold_end = max(hold_start + 30, fuel_out)
+            fuel_samples.append(veh_pt(hold_start, stand_node["x"] + 8, stand_node["y"] + 4, sf_lat, sf_lon, 0.0, True))
+            fuel_samples.append(veh_pt(hold_end, stand_node["x"] + 8, stand_node["y"] + 4, sf_lat, sf_lon, 0.0, True))
+            emit_route_leg(fuel_samples, to_depot, hold_end + 15, 7.5, active=True, lateral_offset_m=8.0)
+            fuel_samples.append(veh_pt(fuel_samples[-1]["timeSec"] + 10, depot["x"] + 3, depot["y"], d_lat, d_lon, 180.0, False))
             vehicles.append(
                 {
                     "id": f"VEH_FUEL_{pf['flightId']}",
                     "type": "FUEL_TRUCK",
                     "label": f"FUEL-{idx + 1}",
                     "assignedFlightId": pf["flightId"],
-                    "samples": [
-                        veh_pt(fuel_in - 40, depot["x"] + 30, depot["y"], df_lat, df_lon, 90.0, False),
-                        veh_pt(fuel_in, stand_node["x"] + 28, stand_node["y"] + 12, sf_lat, sf_lon, 0.0, True),
-                        veh_pt(fuel_out, stand_node["x"] + 28, stand_node["y"] + 12, sf_lat, sf_lon, 0.0, True),
-                        veh_pt(fuel_out + 45, depot["x"] + 30, depot["y"], df_lat, df_lon, 180.0, False),
-                    ],
+                    "serviceRoadRouted": has_service_roads,
+                    "samples": fuel_samples,
                 }
             )
 
+        # 3) Passenger Bus for Remote Stands
         if pf["isRemote"]:
-            db_lat, db_lon = offset_latlon(d_lat, d_lon, 0.0, 26.0)
-            sb_lat, sb_lon = offset_latlon(s_lat, s_lon, -42.0, -24.0)
+            bus_samples: List[Dict[str, Any]] = []
+            emit_route_leg(bus_samples, to_stand, max(0, pf["standStartSec"] - 60), 9.0, active=True, lateral_offset_m=-8.0)
+            emit_route_leg(bus_samples, to_depot, bus_samples[-1]["timeSec"] + 90, 9.0, active=True, lateral_offset_m=-8.0)
+            bus_dep_start = max(bus_samples[-1]["timeSec"] + 20, pf["standEndSec"] - 420)
+            emit_route_leg(bus_samples, to_stand, bus_dep_start, 9.0, active=True, lateral_offset_m=-8.0)
+            emit_route_leg(bus_samples, to_depot, bus_samples[-1]["timeSec"] + 80, 9.0, active=True, lateral_offset_m=-8.0)
+            bus_samples.append(veh_pt(bus_samples[-1]["timeSec"] + 10, depot["x"], depot["y"], d_lat, d_lon, 180.0, False))
             vehicles.append(
                 {
                     "id": f"VEH_BUS_{pf['flightId']}",
                     "type": "PAX_BUS",
                     "label": f"BUS-{idx + 1}",
                     "assignedFlightId": pf["flightId"],
-                    "samples": [
-                        veh_pt(pf["standStartSec"] - 30, depot["x"], depot["y"] - 20, db_lat, db_lon, 0.0, False),
-                        veh_pt(pf["standStartSec"] + 90, stand_node["x"] - 32, stand_node["y"] + 18, sb_lat, sb_lon, 0.0, True),
-                        veh_pt(pf["standStartSec"] + 380, depot["x"], depot["y"] - 20, db_lat, db_lon, 180.0, False),
-                        veh_pt(pf["standEndSec"] - 420, depot["x"], depot["y"] - 20, db_lat, db_lon, 0.0, False),
-                        veh_pt(pf["standEndSec"] - 260, stand_node["x"] - 32, stand_node["y"] + 18, sb_lat, sb_lon, 0.0, True),
-                        veh_pt(pf["standEndSec"] - 40, depot["x"], depot["y"] - 20, db_lat, db_lon, 180.0, False),
-                    ],
+                    "serviceRoadRouted": has_service_roads,
+                    "samples": bus_samples,
                 }
             )
 
-    return vehicles
+    return vehicles, yield_events
 
 
 def run_simulation(
@@ -852,7 +1057,7 @@ def run_simulation(
 
     planned_flights.sort(key=lambda x: x["sibtSec"])
     validation = validate_plan(apt, planned_flights, previous_result.get("flights") if previous_result else None)
-    vehicles = _build_ground_vehicles(apt, planned_flights)
+    vehicles, vehicle_yield_events = _build_ground_vehicles(apt, planned_flights)
 
     events: List[Dict[str, Any]] = []
     for d in disruptions:
@@ -936,6 +1141,7 @@ def run_simulation(
     sim_start_sec = max(0, int(math.floor(min_time)))
     sim_end_sec = int(math.ceil(max_time))
     weather_field = build_weather_field(scenario, apt, sim_start_sec, sim_end_sec)
+    terminal_metrics = _compute_terminal_metrics(apt, planned_flights, sim_start_sec, sim_end_sec)
 
     return {
         "scenarioId": scenario["id"],
@@ -952,6 +1158,7 @@ def run_simulation(
         "events": events,
         "validation": validation,
         "weather": weather_field,
+        "terminalMetrics": terminal_metrics,
         "kpis": {
             "totalDelayMin": round(total_delay_sec / 60.0, 1),
             "avgDelayMin": avg_delay_min,
@@ -965,6 +1172,7 @@ def run_simulation(
             "towCount": tow_count,
             "planChurnCount": gate_res["churnCount"],
             "conflictsHeld": conflicts_held,
+            "vehicleYieldEvents": vehicle_yield_events,
             "validatorViolations": len(validation["violations"]),
             "computeTimeMs": round(max(1.2, (t1 - t0) * 1000.0), 1),
         },
@@ -1100,18 +1308,24 @@ def get_live_world_snapshot(sim: Dict[str, Any], time_sec: float) -> Dict[str, A
         lon_a = a.get("lon", 0.0)
         lat_b = b.get("lat", lat_a)
         lon_b = b.get("lon", lon_a)
-        vehicles.append(
-            {
-                "id": v["id"],
-                "type": v["type"],
-                "label": v["label"],
-                "x": round(a["x"] + (b["x"] - a["x"]) * alpha, 2),
-                "y": round(a["y"] + (b["y"] - a["y"]) * alpha, 2),
-                "lat": round(lat_a + (lat_b - lat_a) * alpha, 7),
-                "lon": round(lon_a + (lon_b - lon_a) * alpha, 7),
-                "headingDeg": b["headingDeg"],
-                "active": True,
-            }
-        )
+        is_yielding = bool(a.get("yielding") or (alpha > 0.7 and b.get("yielding")))
+        yield_to = a.get("yieldToCallsign") or b.get("yieldToCallsign")
+        v_obj: Dict[str, Any] = {
+            "id": v["id"],
+            "type": v["type"],
+            "label": v["label"],
+            "assignedFlightId": v.get("assignedFlightId"),
+            "x": round(a["x"] + (b["x"] - a["x"]) * alpha, 2),
+            "y": round(a["y"] + (b["y"] - a["y"]) * alpha, 2),
+            "lat": round(lat_a + (lat_b - lat_a) * alpha, 7),
+            "lon": round(lon_a + (lon_b - lon_a) * alpha, 7),
+            "headingDeg": b["headingDeg"],
+            "active": True,
+        }
+        if is_yielding:
+            v_obj["yielding"] = True
+            if yield_to:
+                v_obj["yieldToCallsign"] = yield_to
+        vehicles.append(v_obj)
 
     return {"aircraft": aircraft, "vehicles": vehicles, "standStatus": stand_status}

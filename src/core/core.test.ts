@@ -85,8 +85,8 @@ test('artifactReader interpolates backend WGS84 & conformal XY samples accuratel
         label: 'FUEL-1',
         assignedFlightId: 'F1',
         samples: [
-          { timeSec: 100, x: 900, y: 400, lat: 48.34, lon: 11.77, headingDeg: 90, active: true },
-          { timeSec: 200, x: 1100, y: 500, lat: 48.35, lon: 11.79, headingDeg: 90, active: true },
+          { timeSec: 100, x: 900, y: 400, lat: 48.34, lon: 11.77, headingDeg: 90, active: true, yielding: true, yieldToCallsign: 'DLH101' },
+          { timeSec: 200, x: 1100, y: 500, lat: 48.35, lon: 11.79, headingDeg: 90, active: true, yielding: true, yieldToCallsign: 'DLH101' },
         ],
       },
     ],
@@ -119,6 +119,8 @@ test('artifactReader interpolates backend WGS84 & conformal XY samples accuratel
   assert.ok(Math.abs(snap.aircraft[0].lon - 11.79) < 1e-6);
   assert.equal(snap.vehicles.length, 1);
   assert.equal(snap.vehicles[0].x, 1000);
+  assert.equal(snap.vehicles[0].yielding, true);
+  assert.equal(snap.vehicles[0].yieldToCallsign, 'DLH101');
 
   const standOccupied = readWorldArtifactsAtTime(mockSim, 300);
   assert.equal(standOccupied.standStatus.get('G1')?.status, 'OCCUPIED');

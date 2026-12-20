@@ -66,6 +66,7 @@ export interface AirfieldEdge {
   speedLimitMps: number;
   isRunwayCrossing?: boolean;
   isServiceRoad?: boolean;
+  curve?: { cx: number; cy: number };
 }
 
 export interface StandSpec {
@@ -124,6 +125,10 @@ export interface TerminalBlockSpec {
   radiusM?: number;
   polygonLatLon?: [number, number][];
   polygonXy?: [number, number][];
+  architecturalParts?: {
+    kind: string;
+    polygonXy: [number, number][];
+  }[];
 }
 
 export interface ApronPolygonSpec {
@@ -283,6 +288,7 @@ export interface VehicleTrajectory {
   type: VehicleType;
   label: string;
   assignedFlightId: string;
+  serviceRoadRouted?: boolean;
   samples: {
     timeSec: number;
     x: number;
@@ -291,6 +297,8 @@ export interface VehicleTrajectory {
     lon: number;
     headingDeg: number;
     active: boolean;
+    yielding?: boolean;
+    yieldToCallsign?: string;
   }[];
 }
 
@@ -343,8 +351,30 @@ export interface SimulationKPIs {
   towCount: number;
   planChurnCount: number;
   conflictsHeld: number;
+  vehicleYieldEvents?: number;
   validatorViolations: number;
   computeTimeMs: number;
+}
+
+export interface TerminalBuildingMetrics {
+  terminalId: string;
+  label: string;
+  schengen: boolean;
+  shape: string;
+  partsCount: number;
+  standIds: string[];
+  contactCount: number;
+  remoteCount: number;
+  footprintAreaM2: number;
+  totalFlights: number;
+  inboundCount: number;
+  outboundCount: number;
+  avgDwellMin: number;
+  peakOccupancy: number;
+  peakUtilizationPct: number;
+  avgUtilizationPct: number;
+  timelineTimesSec: number[];
+  timelinePct: number[];
 }
 
 export interface PrecipitationCell {
@@ -424,6 +454,7 @@ export interface SimulationResult {
   events: OpsEvent[];
   validation: ValidationReport;
   weather?: WeatherField;
+  terminalMetrics?: TerminalBuildingMetrics[];
   kpis: SimulationKPIs;
   mlMetrics?: {
     analyticMaeSec: number;
@@ -461,12 +492,15 @@ export interface LiveVehicleState {
   id: string;
   type: VehicleType;
   label: string;
+  assignedFlightId?: string;
   x: number;
   y: number;
   lat: number;
   lon: number;
   headingDeg: number;
   active: boolean;
+  yielding?: boolean;
+  yieldToCallsign?: string;
 }
 
 export interface LiveWorldSnapshot {
@@ -537,6 +571,79 @@ export interface IrlComparisonResult {
     gateChangeChurnCount: number;
   };
   diffs: IrlDecisionDiff[];
+}
+
+export interface SkylinkFetchMeta {
+  source: 'skylink_v3.1' | 'sample_irl' | 'custom_upload' | string;
+  airportCode?: string;
+  date?: string;
+  fetchedAtUtc?: string;
+  totalFetchedDepartures?: number;
+  totalFetchedArrivals?: number;
+  cancelledExcluded?: number;
+  simulatedCount: number;
+  gatesReportedInApi?: number;
+  aircraftTypesInferred?: number;
+}
+
+export interface ComparisonReportSummary {
+  airportCode: string;
+  airportName: string;
+  date: string;
+  source: string;
+  generatedAtUtc: string;
+  flightCount: number;
+  delayImprovedFlights: number;
+  gateChangedFlights: number;
+  actualTotalDelayMin: number;
+  simTotalDelayMin: number;
+  totalDelaySavedMin: number;
+  actualAvgTaxiOutMin: number;
+  simAvgTaxiOutMin: number;
+  avgTaxiOutSavedMin: number;
+  actualThroughputPerHr: number;
+  simThroughputPerHr: number;
+  throughputGainPerHr: number;
+  peakQueueReduction: number;
+  validatorViolations: number;
+}
+
+export interface ComparisonReportFlightRow {
+  flightId: string;
+  callsign: string;
+  airline: string;
+  aircraftType: string;
+  originDest: string;
+  status: string;
+  scheduledDeparture: string;
+  actualAobt: string;
+  actualAtot: string;
+  simTsat: string;
+  simTtot: string;
+  actualDelayMin: number;
+  simDelayMin: number;
+  delaySavedMin: number;
+  actualTaxiOutMin: number;
+  simTaxiOutMin: number;
+  taxiSavedMin: number;
+  actualGateRaw: string;
+  actualGateMatched: string;
+  simGate: string;
+  gateChanged: boolean;
+  gateReason: string;
+  actualRunway: string;
+  simRunway: string;
+  runwayChanged: boolean;
+  seqActual: number;
+  seqSim: number;
+  decisionTags: string[];
+}
+
+export interface ComparisonReport {
+  summary: ComparisonReportSummary;
+  flightRows: ComparisonReportFlightRow[];
+  csvReport: string;
+  jsonReport: string;
 }
 
 export interface SavedScenarioLibraryItem {

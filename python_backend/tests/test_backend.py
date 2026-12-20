@@ -11,6 +11,7 @@ try:
 except ImportError:
     TestClient = None  # type: ignore[assignment,misc]
 
+from python_backend.ai_builder import handle_ai_builder_request
 from python_backend.airports import (
     AIRPORT_PRESETS,
     EDDF_AIRPORT,
@@ -61,9 +62,41 @@ class AeroTurnPythonBackendTests(unittest.TestCase):
         cdg_terms = {t["id"]: t for t in LFPG_AIRPORT["terminals"]}
         self.assertLess(haversine_m(cdg_terms["T1_CAMEMBERT"]["centerLat"], cdg_terms["T1_CAMEMBERT"]["centerLon"], 49.01442, 2.54185), 5.0)
 
-        # Verify EDDM real parallel runways 26R / 26L
+        # Verify EDDM real parallel runways 26R / 26L & exact 52 contact + 27 remote = 79 stands
         muc_rwys = {r["id"] for r in EDDM_AIRPORT["runways"]}
         self.assertEqual(muc_rwys, {"26R", "26L"})
+        muc_contact = sum(1 for s in EDDM_AIRPORT["stands"] if s["kind"] == "CONTACT")
+        muc_remote = sum(1 for s in EDDM_AIRPORT["stands"] if s["kind"] == "REMOTE")
+        self.assertEqual(muc_contact, 52)
+        self.assertEqual(muc_remote, 27)
+        self.assertEqual(len(EDDM_AIRPORT["stands"]), 79)
+
+        # Verify dedicated service roads, curved edges, and architectural terminal parts exist on all presets
+        for apt in AIRPORT_PRESETS:
+            svc_edges = [e for e in apt["edges"] if e.get("isServiceRoad")]
+            curved_edges = [e for e in apt["edges"] if e.get("curve")]
+            self.assertGreater(len(svc_edges), 20, f"{apt['id']} missing dedicated service roads")
+            self.assertGreater(len(curved_edges), 5, f"{apt['id']} missing curved taxiway edges")
+            for t in apt["terminals"]:
+                self.assertIn("architecturalParts", t)
+                self.assertGreaterEqual(len(t["architecturalParts"]), 1)
+
+    def test_terminal_metrics_service_vehicles_and_ai_validation(self) -> None:
+        sc = build_scenario_config("peak_bank", airport=EDDM_AIRPORT)
+        sim = run_simulation(sc, "OPTIMIZER", EDDM_AIRPORT)
+        self.assertTrue(sim["validation"]["valid"])
+        self.assertIn("terminalMetrics", sim)
+        self.assertEqual(len(sim["terminalMetrics"]), len(EDDM_AIRPORT["terminals"]))
+        for tm in sim["terminalMetrics"]:
+            self.assertEqual(len(tm["timelinePct"]), 24)
+            self.assertGreater(len(tm["standIds"]), 0)
+        self.assertIn("vehicleYieldEvents", sim["kpis"])
+        self.assertTrue(any(v.get("serviceRoadRouted") for v in sim["vehicles"]))
+
+        with self.assertRaises(ValueError):
+            handle_ai_builder_request({"prompt": "Hello", "mode": "chat", "model": "gemini-1.5-pro"})
+        with self.assertRaises(ValueError):
+            handle_ai_builder_request({"prompt": "x" * 4500, "mode": "chat", "model": "gemini-helium"})
 
     def test_determinism_and_all_presets_zero_violations(self) -> None:
         for preset in SCENARIO_PRESETS:

@@ -2,6 +2,7 @@ import type {
   AircraftTypeSpec,
   AirportDefinition,
   BenchmarkSuiteResult,
+  ComparisonReport,
   GoldenScenarioResult,
   GraphValidationResult,
   IrlComparisonResult,
@@ -10,6 +11,7 @@ import type {
   ScenarioConfig,
   ScenarioPresetMeta,
   SimulationResult,
+  SkylinkFetchMeta,
   WakeCategory,
 } from '../core/types';
 
@@ -57,6 +59,15 @@ async function apiPost<T>(url: string, body: unknown): Promise<T> {
     throw new Error(data.error || `Backend POST ${url} failed (${res.status})`);
   }
   return data;
+}
+
+export async function fetchBackendHealth(): Promise<{
+  ok: boolean;
+  backend: string;
+  aiConfigured: boolean;
+  skylinkConfigured: boolean;
+}> {
+  return apiGet('/api/health');
 }
 
 export async function fetchAirportsCatalog(): Promise<{
@@ -143,8 +154,26 @@ export async function fetchGoldenSuiteFromBackend(): Promise<GoldenScenarioResul
 
 export async function fetchIrlSampleOnBackend(
   airport: AirportDefinition,
-): Promise<{ csvSample: string; comparison: IrlComparisonResult }> {
+): Promise<{
+  csvSample: string;
+  comparison: IrlComparisonResult;
+  report?: ComparisonReport;
+  meta?: SkylinkFetchMeta;
+}> {
   return apiPost('/api/irl/sample', { airport });
+}
+
+export async function fetchSkylinkScheduleAndCompare(params: {
+  airport: AirportDefinition;
+  date?: string;
+  maxFlights?: number;
+  closedRunwayId?: string;
+}): Promise<{
+  meta: SkylinkFetchMeta;
+  comparison: IrlComparisonResult;
+  report: ComparisonReport;
+}> {
+  return apiPost('/api/irl/skylink', params);
 }
 
 export async function runIrlComparisonOnBackend(
@@ -152,12 +181,39 @@ export async function runIrlComparisonOnBackend(
   rawText: string,
   inputFormat: 'csv' | 'json',
   columnMap: IrlCsvColumnMap,
-): Promise<IrlComparisonResult> {
-  const res = await apiPost<{ comparison: IrlComparisonResult }>('/api/irl/compare', {
+): Promise<{
+  comparison: IrlComparisonResult;
+  report?: ComparisonReport;
+  meta?: SkylinkFetchMeta;
+}> {
+  return apiPost('/api/irl/compare', {
     airport,
     rawText,
     inputFormat,
     columnMap,
   });
-  return res.comparison;
+}
+
+export type GeminiChatMode = 'chat' | 'generate' | 'edit' | 'vision' | 'lookup';
+
+export interface GeminiChatRequest {
+  prompt: string;
+  mode: GeminiChatMode;
+  model: string;
+  history?: { role: 'user' | 'assistant'; text: string }[];
+  currentAirport?: AirportDefinition;
+  attachment?: { mimeType: string; dataBase64: string };
+}
+
+export interface GeminiChatResponse {
+  reply: string;
+  airport: AirportDefinition | null;
+  model?: string;
+  sources: { url: string; title: string }[];
+}
+
+export async function sendGeminiChatRequest(
+  payload: GeminiChatRequest,
+): Promise<GeminiChatResponse> {
+  return apiPost<GeminiChatResponse>('/api/ai/chat', payload);
 }

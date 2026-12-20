@@ -11,6 +11,7 @@ import {
   RotateCcw,
   SkipForward,
   SlidersHorizontal,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -24,7 +25,9 @@ import { AirfieldCanvas } from './components/AirfieldCanvas';
 import { AirportBuilderView } from './components/AirportBuilderView';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CloudWorkspaceView } from './components/CloudWorkspaceView';
+import { DownloadReportButtons } from './components/DownloadReportButtons';
 import { GateGantt } from './components/GateGantt';
+import { ImportIrlDayModal } from './components/ImportIrlDayModal';
 import { IrlCompareView } from './components/IrlCompareView';
 import { SavedScenariosDrawer } from './components/SavedScenariosDrawer';
 import { TutorialOverlay, type TutorialStep } from './components/TutorialOverlay';
@@ -33,6 +36,7 @@ import { formatSimClock, formatSimShort } from './components/formatTime';
 import type {
   AirportDefinition,
   BenchmarkSuiteResult,
+  ComparisonReport,
   IrlComparisonResult,
   IrlDecisionDiff,
   PlannerMode,
@@ -40,6 +44,7 @@ import type {
   ScenarioConfig,
   ScenarioPresetMeta,
   SimulationResult,
+  SkylinkFetchMeta,
   WakeCategory,
 } from './core/types';
 import { auth, googleProvider } from './firebase';
@@ -178,6 +183,7 @@ export default function App() {
   const [scenario, setScenario] = useState<ScenarioConfig | null>(null);
   const [plannerMode, setPlannerMode] = useState<PlannerMode>('OPTIMIZER');
   const [savedDrawerOpen, setSavedDrawerOpen] = useState(false);
+  const [importIrlModalOpen, setImportIrlModalOpen] = useState(false);
   const [tutorialOpen, setTutorialOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('tour') === '1';
@@ -193,7 +199,10 @@ export default function App() {
 
   const [irlCompareState, setIrlCompareState] = useState<{
     comparison: IrlComparisonResult;
-    diff: IrlDecisionDiff;
+    diff: IrlDecisionDiff | null;
+    sourceLabel?: string;
+    report?: ComparisonReport | null;
+    meta?: SkylinkFetchMeta | null;
   } | null>(null);
 
   const sim = irlCompareState ? irlCompareState.comparison.optSim : simState;
@@ -564,8 +573,21 @@ export default function App() {
     showNotice(`Loaded "${item.name}" (${item.flightCount} flights on ${item.airportIcao}).`);
   };
 
-  const handleJumpToIrlMap = (comparison: IrlComparisonResult, diff: IrlDecisionDiff) => {
-    setIrlCompareState({ comparison, diff });
+  const handleJumpToIrlMap = (
+    comparison: IrlComparisonResult,
+    diff: IrlDecisionDiff,
+    report?: ComparisonReport | null,
+    meta?: SkylinkFetchMeta | null,
+  ) => {
+    setIrlCompareState({
+      comparison,
+      diff,
+      sourceLabel: meta?.source === 'skylink_v3.1'
+        ? `SkyLink Live · ${meta.airportCode || activeAirport?.icao || 'APT'} (${meta.date || 'today'})`
+        : 'IRL Replay Diff',
+      report: report ?? null,
+      meta: meta ?? null,
+    });
     setPlannerMode('OPTIMIZER');
     setIsPlaying(false);
     setSimTimeSec(Math.max(comparison.optSim.startSec, diff.timeSec));
@@ -574,6 +596,33 @@ export default function App() {
     setActiveTab('airfield');
     showNotice(
       `Inspecting ${diff.callsign} (${diff.kind.replace('_', ' ')}): IRL ${diff.irlDecision} vs Optimizer ${diff.optimizerDecision}.`,
+    );
+  };
+
+  const handleIrlDayLoaded = (
+    comparison: IrlComparisonResult,
+    sourceLabel: string,
+    report?: ComparisonReport | null,
+    meta?: SkylinkFetchMeta | null,
+  ) => {
+    const firstDiff = comparison.diffs[0] ?? null;
+    setIrlCompareState({
+      comparison,
+      diff: firstDiff,
+      sourceLabel,
+      report: report ?? null,
+      meta: meta ?? null,
+    });
+    setPlannerMode('OPTIMIZER');
+    setIsPlaying(false);
+    setSimTimeSec(comparison.optSim.startSec + 300);
+    setSelectedFlightId(firstDiff?.flightId ?? comparison.optSim.flights[0]?.flightId ?? null);
+    setShowRouteOverlay(true);
+    setShowVehicles(true);
+    setActiveTab('airfield');
+    const saved = comparison.deltas.totalDelaySavedMin;
+    showNotice(
+      `Loaded ${sourceLabel} into Live Airfield (${saved >= 0 ? `-${saved}` : `+${Math.abs(saved)}`} min delay vs real-life baseline).`,
     );
   };
 
@@ -850,7 +899,7 @@ export default function App() {
                       aria-label="Airport preset"
                       value={activeAirport.id}
                       onChange={(e) => void handleSelectAirport(e.target.value)}
-                      className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs font-mono text-[#F3F4F6] max-w-[210px]"
+                      className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5 text-xs font-mono text-[#F3F4F6] max-w-[265px]"
                     >
                       {allAirports.map((ap) => {
                         const code = ap.icao || ap.iata;
@@ -995,6 +1044,16 @@ export default function App() {
 
                 <button
                   type="button"
+                  data-testid="import-irl-day-btn"
+                  onClick={() => setImportIrlModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-[#38BDF8]/50 bg-[#0F1115] hover:bg-[#1E232D] text-[#38BDF8] whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Import IRL Day</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => void handleSaveRun()}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] whitespace-nowrap shrink-0"
                 >
@@ -1004,33 +1063,124 @@ export default function App() {
               </div>
             </section>
 
-            {/* Optional IRL Split Inspection Banner */}
+            {/* IRL Day Gains vs Real-Life Baseline Banner */}
             {irlCompareState && (
-              <div className="border border-[#38BDF8]/40 bg-[#161920] rounded px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="px-2 py-0.5 font-mono text-[10px] rounded bg-[#0F1115] border border-[#262B36] text-[#38BDF8]">
-                    IRL VS OPTIMIZER SPLIT
-                  </span>
-                  <span className="font-mono font-semibold text-[#F3F4F6]">
-                    {irlCompareState.diff.callsign}
-                  </span>
-                  <span className="text-[#F59E0B] font-mono">
-                    IRL: {irlCompareState.diff.irlDecision}
-                  </span>
-                  <span className="text-[#10B981] font-mono">
-                    OPT: {irlCompareState.diff.optimizerDecision}
-                  </span>
-                  <span className="text-[#9CA3AF]">
-                    ({irlCompareState.diff.rationale})
-                  </span>
+              <div
+                data-testid="irl-gains-banner"
+                className="border border-[#38BDF8]/40 bg-[#161920] rounded px-4 py-3 space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="px-2 py-0.5 font-mono text-[10px] font-semibold rounded bg-[#0F1115] border border-[#38BDF8]/40 text-[#38BDF8]">
+                      {irlCompareState.meta?.source === 'skylink_v3.1'
+                        ? 'SKYLINK LIVE'
+                        : 'IRL DAY ACTIVE'}
+                    </span>
+                    <span className="font-medium text-[#F3F4F6]">
+                      {irlCompareState.sourceLabel || 'Imported Real-Life Day'}
+                    </span>
+                    <span className="text-[#9CA3AF] font-mono">
+                      · {irlCompareState.comparison.optSim.flights.length} flights vs real-life baseline
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <DownloadReportButtons report={irlCompareState.report} compact />
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('irl')}
+                      className="px-2.5 py-1 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#D1D5DB] whitespace-nowrap"
+                    >
+                      Open Full Diff
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="exit-irl-day-btn"
+                      onClick={() => setIrlCompareState(null)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[#262B36] bg-[#0F1115] hover:bg-[#1E232D] text-[#9CA3AF] hover:text-white whitespace-nowrap"
+                    >
+                      <X className="w-3.5 h-3.5" /> Exit IRL Day
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIrlCompareState(null)}
-                  className="inline-flex items-center gap-1 text-xs text-[#9CA3AF] hover:text-white"
-                >
-                  <X className="w-3.5 h-3.5" /> Exit Split View
-                </button>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-2 border-t border-[#262B36] font-mono tabular-nums">
+                  <div className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5">
+                    <div className="text-[10px] text-[#9CA3AF] uppercase font-sans">Delay Saved</div>
+                    <div
+                      className={`text-sm font-semibold ${
+                        irlCompareState.comparison.deltas.totalDelaySavedMin >= 0
+                          ? 'text-[#10B981]'
+                          : 'text-[#F59E0B]'
+                      }`}
+                    >
+                      {irlCompareState.comparison.deltas.totalDelaySavedMin > 0
+                        ? `-${irlCompareState.comparison.deltas.totalDelaySavedMin} min`
+                        : irlCompareState.comparison.deltas.totalDelaySavedMin < 0
+                          ? `+${Math.abs(irlCompareState.comparison.deltas.totalDelaySavedMin)} min`
+                          : '0.0 min'}
+                    </div>
+                  </div>
+                  <div className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5">
+                    <div className="text-[10px] text-[#9CA3AF] uppercase font-sans">Avg Taxi-Out</div>
+                    <div
+                      className={`text-sm font-semibold ${
+                        irlCompareState.comparison.deltas.avgTaxiOutSavedMin >= 0
+                          ? 'text-[#38BDF8]'
+                          : 'text-[#F59E0B]'
+                      }`}
+                    >
+                      {irlCompareState.comparison.deltas.avgTaxiOutSavedMin > 0
+                        ? `-${irlCompareState.comparison.deltas.avgTaxiOutSavedMin} min`
+                        : irlCompareState.comparison.deltas.avgTaxiOutSavedMin < 0
+                          ? `+${Math.abs(irlCompareState.comparison.deltas.avgTaxiOutSavedMin)} min`
+                          : '0.0 min'}
+                    </div>
+                  </div>
+                  <div className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5">
+                    <div className="text-[10px] text-[#9CA3AF] uppercase font-sans">Throughput Gain</div>
+                    <div
+                      className={`text-sm font-semibold ${
+                        irlCompareState.comparison.deltas.throughputGainPerHr >= 0
+                          ? 'text-[#10B981]'
+                          : 'text-[#F59E0B]'
+                      }`}
+                    >
+                      {irlCompareState.comparison.deltas.throughputGainPerHr >= 0 ? '+' : ''}
+                      {irlCompareState.comparison.deltas.throughputGainPerHr} ops/hr
+                    </div>
+                  </div>
+                  <div className="bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5">
+                    <div className="text-[10px] text-[#9CA3AF] uppercase font-sans">Peak Queue</div>
+                    <div className="text-sm font-semibold text-[#F3F4F6]">
+                      {irlCompareState.comparison.deltas.peakQueueReduction > 0
+                        ? `-${irlCompareState.comparison.deltas.peakQueueReduction} acft`
+                        : `${irlCompareState.comparison.deltas.peakQueueReduction} acft`}
+                    </div>
+                  </div>
+                  <div className="col-span-2 sm:col-span-1 bg-[#0F1115] border border-[#262B36] rounded px-2.5 py-1.5">
+                    <div className="text-[10px] text-[#9CA3AF] uppercase font-sans">GSE Priority Yields</div>
+                    <div className="text-sm font-semibold text-[#F59E0B]">
+                      {sim.kpis.vehicleYieldEvents ?? 0} yields
+                    </div>
+                  </div>
+                </div>
+
+                {irlCompareState.diff && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9CA3AF] pt-1">
+                    <span className="font-mono font-semibold text-[#F3F4F6]">
+                      {irlCompareState.diff.callsign}
+                    </span>
+                    <span className="text-[#F59E0B] font-mono">
+                      IRL: {irlCompareState.diff.irlDecision}
+                    </span>
+                    <span>→</span>
+                    <span className="text-[#10B981] font-mono">
+                      OPT: {irlCompareState.diff.optimizerDecision}
+                    </span>
+                    <span className="truncate">({irlCompareState.diff.rationale})</span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1103,7 +1253,7 @@ export default function App() {
                   {sim.kpis.validatorViolations} Violations
                 </div>
                 <div className="text-xs font-mono tabular-nums text-[#9CA3AF] mt-0.5">
-                  Churn {sim.kpis.planChurnCount} · {sim.kpis.computeTimeMs} ms
+                  Churn {sim.kpis.planChurnCount} · Yields {sim.kpis.vehicleYieldEvents ?? 0} · {sim.kpis.computeTimeMs} ms
                 </div>
               </div>
             </section>
@@ -1402,6 +1552,9 @@ export default function App() {
         {activeTab === 'irl' && (
           <IrlCompareView
             airport={activeAirport}
+            externalComparison={irlCompareState?.comparison}
+            externalReport={irlCompareState?.report}
+            externalMeta={irlCompareState?.meta}
             onJumpToMap={handleJumpToIrlMap}
           />
         )}
@@ -1467,6 +1620,13 @@ export default function App() {
           }
           showNotice(`Saved "${item.name}" to Saved Scenarios Library.`);
         }}
+      />
+
+      <ImportIrlDayModal
+        open={importIrlModalOpen}
+        airport={activeAirport}
+        onClose={() => setImportIrlModalOpen(false)}
+        onLoaded={handleIrlDayLoaded}
       />
 
       <TutorialOverlay

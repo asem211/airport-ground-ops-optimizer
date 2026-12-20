@@ -1,0 +1,31 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+server.js
+coverage/
+
+# Version control & local tooling
+.git/
+.gitignore
+.aistudio/
+.playwright-cli/
+.vscode/
+.idea/
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+python_backend/tests/
+
+# Secrets & local env files (never bake secrets into container images)
+.env
+.env.*
+!.env.example
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

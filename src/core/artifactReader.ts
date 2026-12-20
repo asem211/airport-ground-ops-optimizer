@@ -127,16 +127,20 @@ export function readWorldArtifactsAtTime(
     const b = v.samples[Math.min(v.samples.length - 1, idx + 1)];
     if (!a.active && !b.active) continue;
     const alpha = (timeSec - a.timeSec) / Math.max(0.001, b.timeSec - a.timeSec);
+    const isYielding = Boolean(a.yielding || (alpha > 0.7 && b.yielding));
+    const yieldToCallsign = a.yieldToCallsign || b.yieldToCallsign;
     vehicles.push({
       id: v.id,
       type: v.type,
       label: v.label,
+      assignedFlightId: v.assignedFlightId,
       x: a.x + (b.x - a.x) * alpha,
       y: a.y + (b.y - a.y) * alpha,
       lat: a.lat + (b.lat - a.lat) * alpha,
       lon: a.lon + (b.lon - a.lon) * alpha,
       headingDeg: b.headingDeg,
       active: true,
+      ...(isYielding ? { yielding: true, yieldToCallsign } : {}),
     });
   }
 
